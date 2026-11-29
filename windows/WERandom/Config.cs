@@ -69,10 +69,10 @@ public class Config
 
 	public int BgVideoPort = 28765;
 
-	/// <summary>"keep_last" | "hide" when desktop wallpaper is scene/web.</summary>
+	/// <summary>"keep_last" | "random_video" | "hide" when desktop wallpaper is scene/web.</summary>
 	public string BgVideoOnUnsupported = "keep_last";
 
-	/// <summary>"keep_last" | "preview" when browser fails to decode a video.</summary>
+	/// <summary>"keep_last" | "random_video" | "preview" when browser fails to decode a video.</summary>
 	public string BgVideoOnDecodeError = "keep_last";
 
 	public double BgVideoBlurPx = 3.0;
@@ -156,9 +156,9 @@ public class Config
 			config.BgVideoEnabled = bg.Bool("enabled", config.BgVideoEnabled);
 			config.BgVideoPort = BgVideoService.ClampPort(bg.Int("port", config.BgVideoPort));
 			string onUnsup = bg.Str("onUnsupported", config.BgVideoOnUnsupported).ToLowerInvariant();
-			config.BgVideoOnUnsupported = onUnsup == "hide" ? "hide" : "keep_last";
+			config.BgVideoOnUnsupported = (onUnsup == "hide" || onUnsup == "random_video") ? onUnsup : "keep_last";
 			string onErr = bg.Str("onDecodeError", config.BgVideoOnDecodeError).ToLowerInvariant();
-			config.BgVideoOnDecodeError = onErr == "preview" ? "preview" : "keep_last";
+			config.BgVideoOnDecodeError = (onErr == "preview" || onErr == "random_video") ? onErr : "keep_last";
 			config.BgVideoBlurPx = ClampDouble(bg.Num("blurPx", config.BgVideoBlurPx), 0.0, 40.0);
 			config.BgVideoBrightness = ClampDouble(bg.Num("brightness", config.BgVideoBrightness), 0.1, 2.0);
 			config.BgVideoCanvasAlpha = ClampDouble(bg.Num("canvasAlpha", config.BgVideoCanvasAlpha), 0.0, 1.0);
@@ -217,8 +217,8 @@ public class Config
 		JObj bg = new JObj();
 		bg["enabled"] = BgVideoEnabled;
 		bg["port"] = BgVideoService.ClampPort(BgVideoPort);
-		bg["onUnsupported"] = BgVideoOnUnsupported == "hide" ? "hide" : "keep_last";
-		bg["onDecodeError"] = BgVideoOnDecodeError == "preview" ? "preview" : "keep_last";
+		bg["onUnsupported"] = (BgVideoOnUnsupported == "hide" || BgVideoOnUnsupported == "random_video") ? BgVideoOnUnsupported : "keep_last";
+		bg["onDecodeError"] = (BgVideoOnDecodeError == "preview" || BgVideoOnDecodeError == "random_video") ? BgVideoOnDecodeError : "keep_last";
 		bg["blurPx"] = Math.Round(BgVideoBlurPx, 2);
 		bg["brightness"] = Math.Round(BgVideoBrightness, 3);
 		bg["canvasAlpha"] = Math.Round(BgVideoCanvasAlpha, 3);

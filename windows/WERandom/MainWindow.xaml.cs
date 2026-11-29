@@ -311,8 +311,8 @@ public partial class MainWindow : FluentWindow
 			BgVideoSidebarSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoSidebarAlpha * 100.0)));
 			BgVideoCardSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoCardAlpha * 100.0)));
 			BgVideoFadeMs.Value = Math.Min(5000, Math.Max(0, cfg.BgVideoFadeMs));
-			BgVideoOnUnsupported.SelectedIndex = cfg.BgVideoOnUnsupported == "hide" ? 1 : 0;
-			BgVideoOnDecodeError.SelectedIndex = cfg.BgVideoOnDecodeError == "preview" ? 1 : 0;
+			BgVideoOnUnsupported.SelectedIndex = cfg.BgVideoOnUnsupported == "random_video" ? 1 : (cfg.BgVideoOnUnsupported == "hide" ? 2 : 0);
+			BgVideoOnDecodeError.SelectedIndex = cfg.BgVideoOnDecodeError == "random_video" ? 1 : (cfg.BgVideoOnDecodeError == "preview" ? 2 : 0);
 			BgVideoPauseHidden.IsChecked = cfg.BgVideoPauseWhenHidden;
 			UpdateBgVideoSliderLabels();
 		}
@@ -348,6 +348,14 @@ public partial class MainWindow : FluentWindow
 		_app?.BgVideo?.BroadcastSettings();
 		_tintSave.Stop();
 		_tintSave.Start();
+	}
+
+	private void BgVideoRandom_Click(object sender, RoutedEventArgs e)
+	{
+		ThreadPool.QueueUserWorkItem(delegate
+		{
+			_app?.BgVideo?.SwitchToRandomVideo();
+		});
 	}
 
 	// ---- overview ----
@@ -881,8 +889,8 @@ public partial class MainWindow : FluentWindow
 		cfg.BgVideoSidebarAlpha = Math.Round(BgVideoSidebarSlider.Value / 100.0, 2);
 		cfg.BgVideoCardAlpha = Math.Round(BgVideoCardSlider.Value / 100.0, 2);
 		cfg.BgVideoFadeMs = Math.Min(5000, Math.Max(0, (int)(BgVideoFadeMs.Value ?? cfg.BgVideoFadeMs)));
-		cfg.BgVideoOnUnsupported = BgVideoOnUnsupported.SelectedIndex == 1 ? "hide" : "keep_last";
-		cfg.BgVideoOnDecodeError = BgVideoOnDecodeError.SelectedIndex == 1 ? "preview" : "keep_last";
+		cfg.BgVideoOnUnsupported = BgVideoOnUnsupported.SelectedIndex == 1 ? "random_video" : (BgVideoOnUnsupported.SelectedIndex == 2 ? "hide" : "keep_last");
+		cfg.BgVideoOnDecodeError = BgVideoOnDecodeError.SelectedIndex == 1 ? "random_video" : (BgVideoOnDecodeError.SelectedIndex == 2 ? "preview" : "keep_last");
 		cfg.BgVideoPauseWhenHidden = BgVideoPauseHidden.IsChecked == true;
 		try
 		{

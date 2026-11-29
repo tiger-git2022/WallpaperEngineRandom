@@ -72,6 +72,8 @@ public sealed class BgVideoService : IDisposable
 	private readonly Dictionary<int, MediaEntry> _media = new Dictionary<int, MediaEntry>();
 	private readonly Queue<int> _mediaOrder = new Queue<int>();
 	private readonly Dictionary<string, string> _pollSigs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+	private readonly Dictionary<string, long> _failedDecodeIds = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+	private readonly Random _rng = new Random();
 
 	private TcpListener _listener;
 	private Thread _acceptThread;
@@ -86,6 +88,7 @@ public sealed class BgVideoService : IDisposable
 	private int _revision;
 	private ActiveInfo _active;
 	private DesktopInfo _desktop;
+	private string _lastUnsupportedDesktopKey = "";
 	private string _lastCurrentJson = "";
 	private string _lastError = "";
 	private string _listenError = "";
@@ -230,9 +233,79 @@ public sealed class BgVideoService : IDisposable
 			return;
 		}
 		ConfigureWatchers();
+		lock (_stateLock)
+		{
+			_lastUnsupportedDesktopKey = "";
+		}
 		BroadcastSettings();
 		RefreshAsync();
 		RaiseStateChanged();
+	}
+
+	/// <summary>Picks a random valid video wallpaper from the local library and broadcasts it over SSE.</summary>
+	public bool SwitchToRandomVideo(string excludeId = null, bool markDecodeError = false)
+	{
+		if (!_running)
+		{
+			return false;
+		}
+		try
+		{
+			JObj cache = ReadOptionalJsonObj(_engine.CachePath, 2) ?? new JObj();
+			List<string> projectDirs;
+			List<string> roots = AllowedRoots(out projectDirs);
+			var avoid = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			long now = UtcNowMs();
+			lock (_stateLock)
+			{
+				if (markDecodeError && !string.IsNullOrWhiteSpace(excludeId))
+				{
+					_failedDecodeIds[excludeId.Trim()] = now;
+				}
+				PruneFailedDecodeLocked(now);
+				foreach (string fid in _failedDecodeIds.Keys)
+				{
+					avoid.Add(fid);
+				}
+				if (_active != null && !string.IsNullOrEmpty(_active.Id))
+				{
+					avoid.Add(_active.Id);
+				}
+			}
+			if (!string.IsNullOrWhiteSpace(excludeId))
+			{
+				avoid.Add(excludeId.Trim());
+			}
+			if (!TryPickRandomVideo(cache, projectDirs, roots, avoid, out string rid, out string rtitle, out string rvideo, out string rpreview))
+			{
+				return false;
+			}
+			string broadcastPayload = null;
+			lock (_stateLock)
+			{
+				ActivateLocked(rid, rtitle, rvideo, rpreview);
+				if (_desktop != null && _desktop.Skipped)
+				{
+					_lastUnsupportedDesktopKey = (_desktop.Id ?? "") + "|" + (_desktop.Type ?? "");
+				}
+				string nextJson = Json.Write(BuildCurrentJObjLocked(), pretty: false);
+				if (nextJson != _lastCurrentJson)
+				{
+					_lastCurrentJson = nextJson;
+					broadcastPayload = nextJson;
+				}
+			}
+			if (broadcastPayload != null)
+			{
+				BroadcastSse("wallpaper", broadcastPayload);
+				RaiseStateChanged();
+			}
+			return true;
+		}
+		catch
+		{
+			return false;
+		}
 	}
 
 	/// <summary>Broadcasts appearance settings immediately over SSE without restarting the server.</summary>
@@ -608,6 +681,10 @@ public sealed class BgVideoService : IDisposable
 			}
 
 			string broadcastPayload = null;
+			string currentDesktopKey = (desktop.Id ?? "") + "|" + (desktop.Type ?? "");
+			string onUnsupported = _engine.Cfg.BgVideoOnUnsupported ?? "keep_last";
+			bool needRandom = false;
+			HashSet<string> avoidForRandom = null;
 			lock (_stateLock)
 			{
 				_desktop = desktop;
@@ -615,11 +692,30 @@ public sealed class BgVideoService : IDisposable
 
 				if (valid)
 				{
+					_lastUnsupportedDesktopKey = "";
 					ActivateLocked(id, title, videoPath, previewPath);
 				}
-				else if (string.Equals(_engine.Cfg.BgVideoOnUnsupported, "hide", StringComparison.OrdinalIgnoreCase))
+				else if (string.Equals(onUnsupported, "hide", StringComparison.OrdinalIgnoreCase))
 				{
+					_lastUnsupportedDesktopKey = currentDesktopKey;
 					DeactivateLocked();
+				}
+				else if (string.Equals(onUnsupported, "random_video", StringComparison.OrdinalIgnoreCase))
+				{
+					if (_active == null || !string.Equals(_lastUnsupportedDesktopKey, currentDesktopKey, StringComparison.Ordinal))
+					{
+						needRandom = true;
+						avoidForRandom = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+						PruneFailedDecodeLocked(UtcNowMs());
+						foreach (string fid in _failedDecodeIds.Keys)
+						{
+							avoidForRandom.Add(fid);
+						}
+						if (_active != null && !string.IsNullOrEmpty(_active.Id))
+						{
+							avoidForRandom.Add(_active.Id);
+						}
+					}
 				}
 				else if (_active == null)
 				{
@@ -632,7 +728,27 @@ public sealed class BgVideoService : IDisposable
 						DeactivateLocked();
 					}
 				}
+			}
 
+			if (needRandom)
+			{
+				bool picked = TryPickRandomVideo(cache, projectDirs, roots, avoidForRandom, out string rid, out string rtitle, out string rvideo, out string rpreview);
+				lock (_stateLock)
+				{
+					_lastUnsupportedDesktopKey = currentDesktopKey;
+					if (picked)
+					{
+						ActivateLocked(rid, rtitle, rvideo, rpreview);
+					}
+					else if (_active == null && TryFindHistoryFallback(history, cache, projectDirs, roots, out string fid, out string ftitle, out string fvideo, out string fpreview))
+					{
+						ActivateLocked(fid, ftitle, fvideo, fpreview);
+					}
+				}
+			}
+
+			lock (_stateLock)
+			{
 				string nextJson = Json.Write(BuildCurrentJObjLocked(), pretty: false);
 				if (nextJson != _lastCurrentJson)
 				{
@@ -769,6 +885,186 @@ public sealed class BgVideoService : IDisposable
 						outPreview = ResolvePreview(dir, project, roots);
 						return true;
 					}
+				}
+			}
+		}
+		return false;
+	}
+
+	private void PruneFailedDecodeLocked(long nowMs)
+	{
+		if (_failedDecodeIds.Count == 0)
+		{
+			return;
+		}
+		const long TtlMs = 10 * 60 * 1000;
+		var expired = new List<string>();
+		foreach (var kv in _failedDecodeIds)
+		{
+			if (nowMs - kv.Value > TtlMs)
+			{
+				expired.Add(kv.Key);
+			}
+		}
+		foreach (string k in expired)
+		{
+			_failedDecodeIds.Remove(k);
+		}
+	}
+
+	private bool TryPickRandomVideo(
+		JObj cache,
+		List<string> projectDirs,
+		List<string> roots,
+		HashSet<string> avoidIds,
+		out string outId,
+		out string outTitle,
+		out string outVideo,
+		out string outPreview)
+	{
+		outId = outTitle = outVideo = outPreview = "";
+		var excluded = new HashSet<string>(_engine.Cfg.ExcludeIds ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+		var ids = new List<string>();
+		if (cache != null)
+		{
+			foreach (string key in cache.Keys)
+			{
+				JObj entry = cache.Obj(key);
+				if (entry != null && string.Equals(NormalizeType(entry.Str("y")), "video", StringComparison.Ordinal))
+				{
+					if (!excluded.Contains(key))
+					{
+						ids.Add(key);
+					}
+				}
+			}
+		}
+		if (ids.Count == 0)
+		{
+			foreach (string parent in projectDirs)
+			{
+				try
+				{
+					foreach (string dir in Directory.GetDirectories(parent))
+					{
+						string id = Path.GetFileName(dir);
+						if (!string.IsNullOrEmpty(id) && !excluded.Contains(id))
+						{
+							ids.Add(id);
+						}
+					}
+				}
+				catch
+				{
+				}
+			}
+		}
+		if (ids.Count == 0)
+		{
+			return false;
+		}
+
+		// Try preferred pool (excluding avoidIds) first, then fall back to full pool if only 1 video exists
+		for (int pass = 0; pass < 2; pass++)
+		{
+			List<string> pool = pass == 0 && avoidIds != null && avoidIds.Count > 0
+				? ids.Where(x => !avoidIds.Contains(x)).ToList()
+				: ids.ToList();
+			if (pool.Count == 0)
+			{
+				continue;
+			}
+			int tries = Math.Min(pool.Count, 40);
+			for (int t = 0; t < tries; t++)
+			{
+				int idx;
+				lock (_rng)
+				{
+					idx = t + _rng.Next(pool.Count - t);
+				}
+				string pick = pool[idx];
+				pool[idx] = pool[t];
+				pool[t] = pick;
+				if (TryResolveVideoById(pick, cache, projectDirs, roots, out outId, out outTitle, out outVideo, out outPreview))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private static bool TryResolveVideoById(
+		string id,
+		JObj cache,
+		List<string> projectDirs,
+		List<string> roots,
+		out string outId,
+		out string outTitle,
+		out string outVideo,
+		out string outPreview)
+	{
+		outId = outTitle = outVideo = outPreview = "";
+		if (string.IsNullOrWhiteSpace(id) || id.Contains("/") || id.Contains("\\") || id == "." || id == "..")
+		{
+			return false;
+		}
+		foreach (string parent in projectDirs)
+		{
+			string dir = Path.Combine(parent, id);
+			if (!Directory.Exists(dir))
+			{
+				continue;
+			}
+			JObj project = ReadOptionalJsonObj(Path.Combine(dir, "project.json"), 1) ?? new JObj();
+			JObj cached = cache?.Obj(id);
+			string declaredType = NormalizeType(project.Str("type"));
+			if (declaredType.Length == 0 && cached != null)
+			{
+				declaredType = NormalizeType(cached.Str("y"));
+			}
+			if (declaredType.Length > 0 && declaredType != "video")
+			{
+				continue;
+			}
+			var candidates = new List<string>();
+			string pf = project.Str("file");
+			if (pf.Length > 0)
+			{
+				try { candidates.Add(Path.GetFullPath(Path.Combine(dir, pf))); } catch { }
+			}
+			try
+			{
+				foreach (string f in Directory.GetFiles(dir))
+				{
+					if (VideoExts.Contains(Path.GetExtension(f)))
+					{
+						candidates.Add(f);
+					}
+				}
+			}
+			catch
+			{
+				continue;
+			}
+			foreach (string cand in candidates)
+			{
+				if (!VideoExts.Contains(Path.GetExtension(cand)))
+				{
+					continue;
+				}
+				if (ValidateMediaFile(cand, roots, out string safeVideo, out _))
+				{
+					string title = project.Str("title");
+					if (title.Length == 0 && cached != null)
+					{
+						title = cached.Str("t");
+					}
+					outId = id;
+					outTitle = title.Length > 0 ? title : id;
+					outVideo = safeVideo;
+					outPreview = ResolvePreview(dir, project, roots);
+					return true;
 				}
 			}
 		}
@@ -998,8 +1294,8 @@ public sealed class BgVideoService : IDisposable
 		Config cfg = _engine.Cfg;
 		JObj o = new JObj();
 		o["port"] = ClampPort(cfg.BgVideoPort);
-		o["onUnsupported"] = cfg.BgVideoOnUnsupported == "hide" ? "hide" : "keep_last";
-		o["onDecodeError"] = cfg.BgVideoOnDecodeError == "preview" ? "preview" : "keep_last";
+		o["onUnsupported"] = (cfg.BgVideoOnUnsupported == "hide" || cfg.BgVideoOnUnsupported == "random_video") ? cfg.BgVideoOnUnsupported : "keep_last";
+		o["onDecodeError"] = (cfg.BgVideoOnDecodeError == "preview" || cfg.BgVideoOnDecodeError == "random_video") ? cfg.BgVideoOnDecodeError : "keep_last";
 		o["blurPx"] = Math.Round(cfg.BgVideoBlurPx, 2);
 		o["brightness"] = Math.Round(cfg.BgVideoBrightness, 3);
 		o["canvasAlpha"] = Math.Round(cfg.BgVideoCanvasAlpha, 3);
@@ -1127,6 +1423,37 @@ public sealed class BgVideoService : IDisposable
 				return;
 			}
 
+			if (pathname == "/api/random" && method == "POST")
+			{
+				string excludeId = null;
+				bool markDecodeError = false;
+				if (body != null && body.Length > 0 && body.Length <= 65536)
+				{
+					try
+					{
+						JObj p = Json.ParseObj(Encoding.UTF8.GetString(body));
+						excludeId = p.Str("excludeId");
+						markDecodeError = p.Bool("decodeError", false);
+					}
+					catch
+					{
+					}
+				}
+				bool ok = SwitchToRandomVideo(excludeId, markDecodeError);
+				if (!ok)
+				{
+					WriteJson(stream, method, "404 Not Found", corsHeaders, "{\"error\":\"没有找到可用的随机视频壁纸\"}");
+					return;
+				}
+				string json;
+				lock (_stateLock)
+				{
+					json = Json.Write(BuildCurrentJObjLocked(), pretty: false);
+				}
+				WriteJson(stream, method, "200 OK", corsHeaders, json);
+				return;
+			}
+
 			if (pathname == "/api/events" && method == "GET")
 			{
 				keepOpenForSse = true;
@@ -1213,17 +1540,21 @@ public sealed class BgVideoService : IDisposable
 			if (patch.Has("onUnsupported"))
 			{
 				string v = patch.Str("onUnsupported");
-				if (v != "keep_last" && v != "hide")
+				if (v != "keep_last" && v != "hide" && v != "random_video")
 				{
 					throw new Exception("设置项格式或范围无效：onUnsupported");
 				}
 				cfg.BgVideoOnUnsupported = v;
+				lock (_stateLock)
+				{
+					_lastUnsupportedDesktopKey = "";
+				}
 				needRefresh = true;
 			}
 			if (patch.Has("onDecodeError"))
 			{
 				string v = patch.Str("onDecodeError");
-				if (v != "keep_last" && v != "preview")
+				if (v != "keep_last" && v != "preview" && v != "random_video")
 				{
 					throw new Exception("设置项格式或范围无效：onDecodeError");
 				}

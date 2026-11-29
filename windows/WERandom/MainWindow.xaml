@@ -395,15 +395,26 @@
                                 </ui:CardControl>
                                 <ui:CardControl Icon="{ui:SymbolIcon Filter24}" Header="桌面切到场景 / 网页壁纸时">
                                     <ComboBox x:Name="BgVideoOnUnsupported" MinWidth="220">
-                                        <ComboBoxItem Content="保持上一张视频（推荐）"/>
+                                        <ComboBoxItem Content="保持上一张视频"/>
+                                        <ComboBoxItem Content="随机切一张视频壁纸"/>
                                         <ComboBoxItem Content="隐藏视频背景"/>
                                     </ComboBox>
                                 </ui:CardControl>
                                 <ui:CardControl Icon="{ui:SymbolIcon Image24}" Header="视频解码失败时">
                                     <ComboBox x:Name="BgVideoOnDecodeError" MinWidth="220">
                                         <ComboBoxItem Content="保持上一张视频"/>
+                                        <ComboBoxItem Content="随机切一张视频壁纸"/>
                                         <ComboBoxItem Content="显示静态预览图"/>
                                     </ComboBox>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon ArrowShuffle24}">
+                                    <ui:CardControl.Header>
+                                        <StackPanel>
+                                            <TextBlock Text="手动随机换一张背景视频"/>
+                                            <TextBlock Text="只切背景视频服务，不影响当前桌面壁纸" Style="{StaticResource Muted}"/>
+                                        </StackPanel>
+                                    </ui:CardControl.Header>
+                                    <ui:Button Content="随机换一张" Icon="{ui:SymbolIcon ArrowShuffle24}" Click="BgVideoRandom_Click"/>
                                 </ui:CardControl>
                                 <ui:CardControl Icon="{ui:SymbolIcon Pause24}" Header="窗口最小化或隐藏时自动暂停解码">
                                     <ui:ToggleSwitch x:Name="BgVideoPauseHidden"/>
