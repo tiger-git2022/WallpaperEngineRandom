@@ -65,8 +65,10 @@ public sealed class BgVideoService : IDisposable
 	private readonly Engine _engine;
 	private readonly object _stateLock = new object();
 	private readonly object _clientsLock = new object();
+	private readonly object _mediaSocketsLock = new object();
 	private readonly object _watchLock = new object();
 	private readonly List<SseClient> _clients = new List<SseClient>();
+	private readonly HashSet<TcpClient> _mediaSockets = new HashSet<TcpClient>();
 	private readonly Dictionary<int, MediaEntry> _media = new Dictionary<int, MediaEntry>();
 	private readonly Queue<int> _mediaOrder = new Queue<int>();
 	private readonly Dictionary<string, string> _pollSigs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -200,6 +202,7 @@ public sealed class BgVideoService : IDisposable
 		try { _listener?.Stop(); } catch { }
 		_listener = null;
 		CloseAllSseClients();
+		CloseAllMediaSockets();
 		if (wasRunning)
 		{
 			_engine.Log.Log("背景视频同步服务已停止");
@@ -1150,7 +1153,23 @@ public sealed class BgVideoService : IDisposable
 					return;
 				}
 				headers.TryGetValue("range", out string rangeHeader);
-				ServeMediaFile(stream, method, corsHeaders, filePath, rangeHeader);
+				// Video playback pauses reading once the browser buffer fills; do not abort on 30s write timeout.
+				client.SendTimeout = 0;
+				lock (_mediaSocketsLock)
+				{
+					_mediaSockets.Add(client);
+				}
+				try
+				{
+					ServeMediaFile(stream, method, corsHeaders, filePath, rangeHeader);
+				}
+				finally
+				{
+					lock (_mediaSocketsLock)
+					{
+						_mediaSockets.Remove(client);
+					}
+				}
 				return;
 			}
 
@@ -1417,6 +1436,20 @@ public sealed class BgVideoService : IDisposable
 		}
 	}
 
+	private void CloseAllMediaSockets()
+	{
+		List<TcpClient> snapshot;
+		lock (_mediaSocketsLock)
+		{
+			snapshot = _mediaSockets.ToList();
+			_mediaSockets.Clear();
+		}
+		foreach (TcpClient c in snapshot)
+		{
+			try { c.Close(); } catch { }
+		}
+	}
+
 	private static void CloseSseClient(SseClient c)
 	{
 		c.Closed = true;
@@ -1424,7 +1457,7 @@ public sealed class BgVideoService : IDisposable
 		try { c.Tcp?.Close(); } catch { }
 	}
 
-	private static void ServeMediaFile(NetworkStream stream, string method, string corsHeaders, string filePath, string rangeHeader)
+	private void ServeMediaFile(NetworkStream stream, string method, string corsHeaders, string filePath, string rangeHeader)
 	{
 		FileInfo fi;
 		try
@@ -1527,7 +1560,7 @@ public sealed class BgVideoService : IDisposable
 		}
 		byte[] buf = new byte[65536];
 		long remaining = contentLength;
-		while (remaining > 0)
+		while (remaining > 0 && _running)
 		{
 			int toRead = (int)Math.Min(buf.Length, remaining);
 			int n = fs.Read(buf, 0, toRead);
@@ -1538,7 +1571,10 @@ public sealed class BgVideoService : IDisposable
 			stream.Write(buf, 0, n);
 			remaining -= n;
 		}
-		stream.Flush();
+		if (_running)
+		{
+			stream.Flush();
+		}
 	}
 
 	private static bool ReadHttpRequest(
