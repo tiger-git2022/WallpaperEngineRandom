@@ -88,6 +88,8 @@ public class Config
 
 	public double BgVideoSidebarBlurPx = 14.0;
 
+	public double BgVideoCardBlurPx = 8.0;
+
 	public double BgVideoBrightness = 0.9;
 
 	public double BgVideoCanvasAlpha = 0.72;
@@ -179,6 +181,7 @@ public class Config
 			config.BgVideoStreamQuality = Math.Min(95, Math.Max(40, bg.Int("streamQuality", config.BgVideoStreamQuality)));
 			config.BgVideoBlurPx = ClampDouble(bg.Num("blurPx", config.BgVideoBlurPx), 0.0, 40.0);
 			config.BgVideoSidebarBlurPx = ClampDouble(bg.Num("sidebarBlurPx", config.BgVideoSidebarBlurPx), 0.0, 40.0);
+			config.BgVideoCardBlurPx = ClampDouble(bg.Num("cardBlurPx", config.BgVideoCardBlurPx), 0.0, 40.0);
 			config.BgVideoBrightness = ClampDouble(bg.Num("brightness", config.BgVideoBrightness), 0.1, 2.0);
 			config.BgVideoCanvasAlpha = ClampDouble(bg.Num("canvasAlpha", config.BgVideoCanvasAlpha), 0.0, 1.0);
 			config.BgVideoSidebarAlpha = ClampDouble(bg.Num("sidebarAlpha", config.BgVideoSidebarAlpha), 0.0, 1.0);
@@ -245,6 +248,7 @@ public class Config
 		bg["streamQuality"] = Math.Min(95, Math.Max(40, BgVideoStreamQuality));
 		bg["blurPx"] = Math.Round(BgVideoBlurPx, 2);
 		bg["sidebarBlurPx"] = Math.Round(BgVideoSidebarBlurPx, 2);
+		bg["cardBlurPx"] = Math.Round(BgVideoCardBlurPx, 2);
 		bg["brightness"] = Math.Round(BgVideoBrightness, 3);
 		bg["canvasAlpha"] = Math.Round(BgVideoCanvasAlpha, 3);
 		bg["sidebarAlpha"] = Math.Round(BgVideoSidebarAlpha, 3);

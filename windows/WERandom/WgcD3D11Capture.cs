@@ -162,6 +162,8 @@ float4 PS(VSOut i) : SV_Target { return tex.Sample(smp, i.uv); }
 	private SizeInt32 _poolSize;
 	private int _frameCounter;
 	private readonly MemoryStream _ms = new MemoryStream(131072);
+	private EncoderParameters _encParams;
+	private int _cachedQuality = -1;
 
 	private TryGetNextFrameDelegate _tryGetNextFrame;
 	private RecreatePoolDelegate _recreatePool;
@@ -436,10 +438,13 @@ float4 PS(VSOut i) : SV_Target { return tex.Sample(smp, i.uv); }
 
 	/// <summary>
 	/// Pulls the latest available WGC frame (draining stale queued frames), downscales on GPU,
-	/// and returns JPEG bytes. Returns null when no new frame has arrived yet.
+	/// and encodes JPEG into the internal reusable buffer (zero-copy out segment).
+	/// Returns false when no new frame has arrived yet.
 	/// </summary>
-	public byte[] TryCaptureNextJpeg(int maxWidth, int quality, out bool looksBlack)
+	public bool TryCaptureNextJpeg(int maxWidth, int quality, out byte[] buffer, out int length, out bool looksBlack)
 	{
+		buffer = null;
+		length = 0;
 		looksBlack = false;
 		IntPtr latest = IntPtr.Zero;
 		while (true)
@@ -457,7 +462,7 @@ float4 PS(VSOut i) : SV_Target { return tex.Sample(smp, i.uv); }
 		}
 		if (latest == IntPtr.Zero)
 		{
-			return null;
+			return false;
 		}
 
 		IntPtr surface = IntPtr.Zero;
@@ -477,19 +482,19 @@ float4 PS(VSOut i) : SV_Target { return tex.Sample(smp, i.uv); }
 			int hr = Vtbl<GetSurfaceDelegate>(latest, 6)(latest, out surface);
 			if (hr != 0 || surface == IntPtr.Zero)
 			{
-				return null;
+				return false;
 			}
 			Guid iidAccess = IidDxgiInterfaceAccess;
 			hr = Marshal.QueryInterface(surface, ref iidAccess, out access);
 			if (hr != 0 || access == IntPtr.Zero)
 			{
-				return null;
+				return false;
 			}
 			Guid iidTex = IidTexture2D;
 			hr = Vtbl<GetInterfaceDelegate>(access, 3)(access, ref iidTex, out tex);
 			if (hr != 0 || tex == IntPtr.Zero)
 			{
-				return null;
+				return false;
 			}
 
 			Vtbl<GetTexDescDelegate>(tex, 10)(tex, out D3D11_TEXTURE2D_DESC td);
@@ -497,7 +502,7 @@ float4 PS(VSOut i) : SV_Target { return tex.Sample(smp, i.uv); }
 			int srcH = (int)td.Height;
 			if (srcW < 64 || srcH < 64)
 			{
-				return null;
+				return false;
 			}
 
 			int targetMax = Math.Max(640, Math.Min(3840, maxWidth));
@@ -516,7 +521,7 @@ float4 PS(VSOut i) : SV_Target { return tex.Sample(smp, i.uv); }
 			hr = _createSRV(_dev, sampleSource, IntPtr.Zero, out srv);
 			if (hr != 0 || srv == IntPtr.Zero)
 			{
-				return null;
+				return false;
 			}
 
 			var vp = new D3D11_VIEWPORT { TopLeftX = 0, TopLeftY = 0, Width = dstW, Height = dstH, MinDepth = 0, MaxDepth = 1 };
@@ -535,29 +540,41 @@ float4 PS(VSOut i) : SV_Target { return tex.Sample(smp, i.uv); }
 			hr = _map(_ctx, _stgTex, 0, 1 /*READ*/, 0, out D3D11_MAPPED_SUBRESOURCE mapped);
 			if (hr != 0 || mapped.pData == IntPtr.Zero)
 			{
-				return null;
+				return false;
 			}
 			try
 			{
+				if ((_frameCounter++ % 30) == 0)
+				{
+					looksBlack = SampleIsAllBlack(mapped.pData, (int)mapped.RowPitch, dstW, dstH);
+				}
 				_ms.SetLength(0);
 				using (var bmp = new Bitmap(dstW, dstH, (int)mapped.RowPitch, PixelFormat.Format32bppRgb, mapped.pData))
 				{
-					if ((_frameCounter++ % 30) == 0)
-					{
-						looksBlack = SampleIsAllBlack(bmp);
-					}
 					if (JpegCodec != null)
 					{
-						using var ep = new EncoderParameters(1);
-						ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, Math.Max(40L, Math.Min(95L, quality)));
-						bmp.Save(_ms, JpegCodec, ep);
+						int q = Math.Max(40, Math.Min(95, quality));
+						if (_encParams == null || _cachedQuality != q)
+						{
+							_encParams?.Dispose();
+							_encParams = new EncoderParameters(1);
+							_encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)q);
+							_cachedQuality = q;
+						}
+						bmp.Save(_ms, JpegCodec, _encParams);
 					}
 					else
 					{
 						bmp.Save(_ms, ImageFormat.Jpeg);
 					}
 				}
-				return _ms.ToArray();
+				length = (int)_ms.Length;
+				if (length <= 0)
+				{
+					return false;
+				}
+				buffer = _ms.GetBuffer();
+				return true;
 			}
 			finally
 			{
@@ -636,18 +653,24 @@ float4 PS(VSOut i) : SV_Target { return tex.Sample(smp, i.uv); }
 		_dstH = h;
 	}
 
-	private static bool SampleIsAllBlack(Bitmap bmp)
+	private static bool SampleIsAllBlack(IntPtr pData, int rowPitch, int w, int h)
 	{
-		int w = bmp.Width;
-		int h = bmp.Height;
+		if (pData == IntPtr.Zero || rowPitch < w * 4 || w < 5 || h < 5)
+		{
+			return false;
+		}
 		int[] xs = { w / 5, w / 2, w * 4 / 5 };
 		int[] ys = { h / 5, h / 2, h * 4 / 5 };
 		foreach (int y in ys)
 		{
+			int rowOff = y * rowPitch;
 			foreach (int x in xs)
 			{
-				Color c = bmp.GetPixel(x, y);
-				if (c.R > 4 || c.G > 4 || c.B > 4)
+				int bgra = Marshal.ReadInt32(pData, rowOff + x * 4);
+				int b = bgra & 0xFF;
+				int g = (bgra >> 8) & 0xFF;
+				int r = (bgra >> 16) & 0xFF;
+				if (r > 4 || g > 4 || b > 4)
 				{
 					return false;
 				}
@@ -728,6 +751,8 @@ float4 PS(VSOut i) : SV_Target { return tex.Sample(smp, i.uv); }
 		SafeRelease(ref _dxgiDev);
 		SafeRelease(ref _ctx);
 		SafeRelease(ref _dev);
+		_encParams?.Dispose();
+		_encParams = null;
 		_ms.Dispose();
 	}
 }

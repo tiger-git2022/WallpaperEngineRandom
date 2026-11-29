@@ -2,6 +2,13 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.14.1] - 2026-11-30
+
+### 改进与新增
+- 优化桌面实时镜像（`WGC+D3D11`）帧率上限：启用 Windows 1 ms 高精度定时器（`timeBeginPeriod(1)`）消除 `Thread.Sleep` 15.6 ms 量化导致的 20 fps 天花板，改用单调高精节拍 + `TcpClient.NoDelay` 单次发送 + 零拷贝 JPEG 缓冲区与 `EncoderParameters` 复用，并用直接内存采样替换黑帧检测 `GetPixel`，在 WE 30 fps 设置下可稳定跑满近 30 fps（WE 调至 60 fps 时可进一步提升至 45–60 fps）。
+- 修复拖动外观滑条自动保存时误重启桌面镜像会话的问题。
+- 「基本设置 → 背景视频同步服务」新增「弹窗 / 卡片模糊度」（`cardBlurPx`，`0–40 px`）独立滑条并通过 SSE 实时同步，支持单独控制悬浮菜单与弹出选项层的磨砂模糊度。
+
 ## [1.14.0] - 2026-11-30
 
 ### 改进

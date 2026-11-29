@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -58,6 +59,12 @@ public sealed class BgVideoService : IDisposable
 	private static readonly Regex VideoRouteRe = new Regex("^/media/(\\d+)/video$", RegexOptions.Compiled);
 	private static readonly Regex PreviewRouteRe = new Regex("^/preview/(\\d+)$", RegexOptions.Compiled);
 	private static readonly Regex RangeHeaderRe = new Regex("^bytes=(\\d*)-(\\d*)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+	[DllImport("winmm.dll")]
+	private static extern uint timeBeginPeriod(uint uPeriod);
+
+	[DllImport("winmm.dll")]
+	private static extern uint timeEndPeriod(uint uPeriod);
 	private static readonly HashSet<string> VideoExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".mp4", ".webm" };
 	private static readonly string[] PreviewCandidates = { "preview.jpg", "preview.gif", "preview.png", "preview.jpeg", "preview.webp" };
 	private const int MaxMediaRevisions = 32;
@@ -252,7 +259,7 @@ public sealed class BgVideoService : IDisposable
 		{
 			_lastUnsupportedDesktopKey = "";
 			_streamWarning = "";
-			if (IsDesktopStreamMode())
+			if (IsDesktopStreamMode() && (_active == null || _active.Type != "stream"))
 			{
 				_streamSessionId++;
 			}
@@ -1370,6 +1377,7 @@ public sealed class BgVideoService : IDisposable
 		o["streamQuality"] = Math.Min(95, Math.Max(40, cfg.BgVideoStreamQuality));
 		o["blurPx"] = Math.Round(cfg.BgVideoBlurPx, 2);
 		o["sidebarBlurPx"] = Math.Round(cfg.BgVideoSidebarBlurPx, 2);
+		o["cardBlurPx"] = Math.Round(cfg.BgVideoCardBlurPx, 2);
 		o["brightness"] = Math.Round(cfg.BgVideoBrightness, 3);
 		o["canvasAlpha"] = Math.Round(cfg.BgVideoCanvasAlpha, 3);
 		o["sidebarAlpha"] = Math.Round(cfg.BgVideoSidebarAlpha, 3);
@@ -1530,6 +1538,7 @@ public sealed class BgVideoService : IDisposable
 
 			if (pathname == "/stream/desktop" && method == "GET")
 			{
+				client.NoDelay = true;
 				client.SendTimeout = 10000;
 				lock (_mediaSocketsLock)
 				{
@@ -1721,6 +1730,15 @@ public sealed class BgVideoService : IDisposable
 					throw new Exception("设置项格式或范围无效：sidebarBlurPx");
 				}
 				cfg.BgVideoSidebarBlurPx = v;
+			}
+			if (patch.Has("cardBlurPx"))
+			{
+				double v = patch.Num("cardBlurPx", -1);
+				if (double.IsNaN(v) || v < 0 || v > 40)
+				{
+					throw new Exception("设置项格式或范围无效：cardBlurPx");
+				}
+				cfg.BgVideoCardBlurPx = v;
 			}
 			if (patch.Has("brightness"))
 			{
@@ -1975,20 +1993,25 @@ public sealed class BgVideoService : IDisposable
 		long wgcStartedAt = 0;
 		bool wgcReceivedFrame = false;
 		bool wgcDisabledForHwnd = false;
-		byte[] lastSentJpeg = null;
+		byte[] keepaliveBuf = null;
+		int keepaliveLen = 0;
+		long lastKeepaliveCopyMs = 0;
 		long lastSendMs = 0;
-		var sw = new System.Diagnostics.Stopwatch();
+		long lastSentTicks = 0;
+		double tickFreq = System.Diagnostics.Stopwatch.Frequency;
+		byte[] headTmp = new byte[128];
+		using var sendBuf = new MemoryStream(196608);
 		WgcD3D11Capture wgc = null;
 		using var gdiFallback = new DesktopWallpaperCapture.Session();
+		bool timerBoosted = false;
 		try
 		{
+			try { timerBoosted = timeBeginPeriod(1) == 0; } catch { }
 			while (_running && IsDesktopStreamMode())
 			{
-				sw.Restart();
 				int fps = Math.Min(60, Math.Max(5, _engine.Cfg.BgVideoStreamFps));
 				int maxW = Math.Min(3840, Math.Max(640, _engine.Cfg.BgVideoStreamMaxWidth));
 				int quality = Math.Min(95, Math.Max(40, _engine.Cfg.BgVideoStreamQuality));
-				int intervalMs = Math.Max(15, 1000 / fps);
 
 				long nowMs = UtcNowMs();
 				if (!DesktopWallpaperCapture.IsValidWindow(hwnd) && nowMs - lastFindTicks >= 1500)
@@ -2034,12 +2057,36 @@ public sealed class BgVideoService : IDisposable
 					}
 				}
 
-				byte[] jpeg = null;
+				// High-resolution monotonic pacing with slight headroom so 30fps WE isn't beat-throttled below 30fps
+				if (lastSentTicks > 0 && fps < 60)
+				{
+					double minGapTicks = (tickFreq / fps) * (wgc != null ? 0.90 : 0.98);
+					long targetTicks = lastSentTicks + (long)minGapTicks;
+					while (_running && IsDesktopStreamMode())
+					{
+						long remainTicks = targetTicks - System.Diagnostics.Stopwatch.GetTimestamp();
+						if (remainTicks <= 0)
+						{
+							break;
+						}
+						double remainMs = remainTicks * 1000.0 / tickFreq;
+						if (remainMs >= 1.8)
+						{
+							Thread.Sleep(Math.Max(1, (int)remainMs - 1));
+						}
+						else
+						{
+							break;
+						}
+					}
+				}
+
+				byte[] jpegBuf = null;
+				int jpegLen = 0;
 				bool looksBlack = false;
 				if (wgc != null)
 				{
-					jpeg = wgc.TryCaptureNextJpeg(maxW, quality, out looksBlack);
-					if (jpeg != null)
+					if (wgc.TryCaptureNextJpeg(maxW, quality, out jpegBuf, out jpegLen, out looksBlack))
 					{
 						wgcReceivedFrame = true;
 					}
@@ -2054,27 +2101,30 @@ public sealed class BgVideoService : IDisposable
 							_engine.Log.Log("WGC 超过 2.5 秒未收到首帧，已自动回退 PrintWindow");
 							continue;
 						}
-						// If wall is temporarily static, re-send last frame once per second as keepalive, else short wait
-						if (lastSentJpeg != null && UtcNowMs() - lastSendMs >= 1000)
+						// If wall is temporarily static, re-send last frame once per second as keepalive, else 1ms high-res poll
+						if (keepaliveBuf != null && keepaliveLen > 0 && UtcNowMs() - lastSendMs >= 1000)
 						{
-							jpeg = lastSentJpeg;
+							jpegBuf = keepaliveBuf;
+							jpegLen = keepaliveLen;
 						}
 						else
 						{
-							Thread.Sleep(4);
+							Thread.Sleep(1);
 							continue;
 						}
 					}
 				}
 				else
 				{
-					jpeg = gdiFallback.CaptureJpeg(hwnd, maxW, quality, out looksBlack);
-					if (jpeg == null || jpeg.Length == 0)
+					byte[] gdiJpeg = gdiFallback.CaptureJpeg(hwnd, maxW, quality, out looksBlack);
+					if (gdiJpeg == null || gdiJpeg.Length == 0)
 					{
 						hwnd = IntPtr.Zero;
 						Thread.Sleep(300);
 						continue;
 					}
+					jpegBuf = gdiJpeg;
+					jpegLen = gdiJpeg.Length;
 				}
 
 				if (looksBlack)
@@ -2092,39 +2142,48 @@ public sealed class BgVideoService : IDisposable
 				}
 
 				string partHead = "--werandomframe\r\nContent-Type: image/jpeg\r\nContent-Length: "
-					+ jpeg.Length.ToString(CultureInfo.InvariantCulture) + "\r\n\r\n";
-				byte[] partBytes = Encoding.ASCII.GetBytes(partHead);
-				stream.Write(partBytes, 0, partBytes.Length);
-				stream.Write(jpeg, 0, jpeg.Length);
-				stream.Write(new byte[] { 13, 10 }, 0, 2);
-				stream.Flush();
-				lastSentJpeg = jpeg;
+					+ jpegLen.ToString(CultureInfo.InvariantCulture) + "\r\n\r\n";
+				int headLen = Encoding.ASCII.GetBytes(partHead, 0, partHead.Length, headTmp, 0);
+				sendBuf.SetLength(0);
+				sendBuf.Write(headTmp, 0, headLen);
+				sendBuf.Write(jpegBuf, 0, jpegLen);
+				sendBuf.WriteByte(13);
+				sendBuf.WriteByte(10);
+				stream.Write(sendBuf.GetBuffer(), 0, (int)sendBuf.Length);
+
+				lastSentTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 				lastSendMs = UtcNowMs();
+				if (jpegBuf != keepaliveBuf && (keepaliveLen == 0 || lastSendMs - lastKeepaliveCopyMs >= 500))
+				{
+					if (keepaliveBuf == null || keepaliveBuf.Length < jpegLen)
+					{
+						keepaliveBuf = new byte[Math.Max(jpegLen, 131072)];
+					}
+					Buffer.BlockCopy(jpegBuf, 0, keepaliveBuf, 0, jpegLen);
+					keepaliveLen = jpegLen;
+					lastKeepaliveCopyMs = lastSendMs;
+				}
 
 				framesInSec++;
-				long tNow = lastSendMs;
-				if (tNow - fpsWindowStart >= 2000)
+				if (lastSendMs - fpsWindowStart >= 2000)
 				{
-					double measured = framesInSec * 1000.0 / Math.Max(1, tNow - fpsWindowStart);
+					double measured = framesInSec * 1000.0 / Math.Max(1, lastSendMs - fpsWindowStart);
 					framesInSec = 0;
-					fpsWindowStart = tNow;
+					fpsWindowStart = lastSendMs;
 					lock (_stateLock)
 					{
 						_actualStreamFps = measured;
 					}
 					RaiseStateChanged();
 				}
-
-				int elapsed = (int)sw.ElapsedMilliseconds;
-				int sleep = intervalMs - elapsed;
-				if (sleep > 2)
-				{
-					Thread.Sleep(sleep);
-				}
 			}
 		}
 		finally
 		{
+			if (timerBoosted)
+			{
+				try { timeEndPeriod(1); } catch { }
+			}
 			wgc?.Dispose();
 			lock (_stateLock)
 			{

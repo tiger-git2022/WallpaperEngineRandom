@@ -312,6 +312,7 @@ public partial class MainWindow : FluentWindow
 			BgVideoPort.Value = BgVideoService.ClampPort(cfg.BgVideoPort);
 			BgVideoBlurSlider.Value = Math.Min(40, Math.Max(0, cfg.BgVideoBlurPx));
 			BgVideoSidebarBlurSlider.Value = Math.Min(40, Math.Max(0, cfg.BgVideoSidebarBlurPx));
+			BgVideoCardBlurSlider.Value = Math.Min(40, Math.Max(0, cfg.BgVideoCardBlurPx));
 			BgVideoBrightSlider.Value = Math.Min(200, Math.Max(10, Math.Round(cfg.BgVideoBrightness * 100.0)));
 			BgVideoCanvasSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoCanvasAlpha * 100.0)));
 			BgVideoSidebarSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoSidebarAlpha * 100.0)));
@@ -337,6 +338,7 @@ public partial class MainWindow : FluentWindow
 		BgVideoStreamQualityText.Text = ((int)Math.Round(BgVideoStreamQualitySlider.Value)) + "%";
 		BgVideoBlurText.Text = BgVideoBlurSlider.Value.ToString("0.#", CultureInfo.InvariantCulture) + " px";
 		BgVideoSidebarBlurText.Text = BgVideoSidebarBlurSlider.Value.ToString("0.#", CultureInfo.InvariantCulture) + " px";
+		BgVideoCardBlurText.Text = BgVideoCardBlurSlider.Value.ToString("0.#", CultureInfo.InvariantCulture) + " px";
 		BgVideoBrightText.Text = ((int)Math.Round(BgVideoBrightSlider.Value)) + "%";
 		BgVideoCanvasText.Text = ((int)Math.Round(BgVideoCanvasSlider.Value)) + "%";
 		BgVideoSidebarText.Text = ((int)Math.Round(BgVideoSidebarSlider.Value)) + "%";
@@ -364,6 +366,7 @@ public partial class MainWindow : FluentWindow
 		cfg.BgVideoStreamQuality = Math.Min(95, Math.Max(40, (int)Math.Round(BgVideoStreamQualitySlider.Value)));
 		cfg.BgVideoBlurPx = Math.Round(BgVideoBlurSlider.Value, 1);
 		cfg.BgVideoSidebarBlurPx = Math.Round(BgVideoSidebarBlurSlider.Value, 1);
+		cfg.BgVideoCardBlurPx = Math.Round(BgVideoCardBlurSlider.Value, 1);
 		cfg.BgVideoBrightness = Math.Round(BgVideoBrightSlider.Value / 100.0, 2);
 		cfg.BgVideoCanvasAlpha = Math.Round(BgVideoCanvasSlider.Value / 100.0, 2);
 		cfg.BgVideoSidebarAlpha = Math.Round(BgVideoSidebarSlider.Value / 100.0, 2);
@@ -914,6 +917,7 @@ public partial class MainWindow : FluentWindow
 		cfg.BgVideoPort = BgVideoService.ClampPort((int)(BgVideoPort.Value ?? cfg.BgVideoPort));
 		cfg.BgVideoBlurPx = Math.Round(BgVideoBlurSlider.Value, 1);
 		cfg.BgVideoSidebarBlurPx = Math.Round(BgVideoSidebarBlurSlider.Value, 1);
+		cfg.BgVideoCardBlurPx = Math.Round(BgVideoCardBlurSlider.Value, 1);
 		cfg.BgVideoBrightness = Math.Round(BgVideoBrightSlider.Value / 100.0, 2);
 		cfg.BgVideoCanvasAlpha = Math.Round(BgVideoCanvasSlider.Value / 100.0, 2);
 		cfg.BgVideoSidebarAlpha = Math.Round(BgVideoSidebarSlider.Value / 100.0, 2);
