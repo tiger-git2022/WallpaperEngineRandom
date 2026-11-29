@@ -14,7 +14,7 @@ namespace WERandom;
 /// <summary>
 /// Captures Wallpaper Engine's live render window (child of WorkerW / Progman) using
 /// PrintWindow(PW_RENDERFULLCONTENT), so foreground windows and desktop icons are excluded.
-/// Encodes scaled JPEG frames for loopback MJPEG streaming.
+/// Reuses Bitmap / MemoryStream buffers per capture session to avoid GC stalls.
 /// </summary>
 internal static class DesktopWallpaperCapture
 {
@@ -57,6 +57,105 @@ internal static class DesktopWallpaperCapture
 
 	private static readonly ImageCodecInfo JpegCodec = ImageCodecInfo.GetImageEncoders()
 		.FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
+
+	/// <summary>Reusable per-connection buffer set to avoid multi-GB/s Bitmap allocations.</summary>
+	public sealed class Session : IDisposable
+	{
+		private Bitmap _raw;
+		private Bitmap _scaled;
+		private readonly MemoryStream _ms = new MemoryStream(131072);
+		private int _frameIndex;
+
+		public byte[] CaptureJpeg(IntPtr hWnd, int maxWidth, int quality, out bool looksBlack)
+		{
+			looksBlack = false;
+			if (!IsValidWindow(hWnd) || !GetWindowRect(hWnd, out RECT r))
+			{
+				return null;
+			}
+			int srcW = r.Right - r.Left;
+			int srcH = r.Bottom - r.Top;
+			if (srcW < 64 || srcH < 64)
+			{
+				return null;
+			}
+
+			if (_raw == null || _raw.Width != srcW || _raw.Height != srcH)
+			{
+				_raw?.Dispose();
+				_raw = new Bitmap(srcW, srcH, PixelFormat.Format32bppRgb);
+			}
+
+			bool ok;
+			using (Graphics g = Graphics.FromImage(_raw))
+			{
+				IntPtr hdc = g.GetHdc();
+				try
+				{
+					ok = PrintWindow(hWnd, hdc, PwRenderFullContent);
+				}
+				finally
+				{
+					g.ReleaseHdc(hdc);
+				}
+			}
+			if (!ok)
+			{
+				return null;
+			}
+
+			// Check for black frames occasionally (avoids 9x LockBits overhead on every frame)
+			if ((_frameIndex++ % 20) == 0)
+			{
+				looksBlack = SampleIsAllBlack(_raw);
+			}
+
+			Bitmap toEncode = _raw;
+			int targetMax = Math.Max(640, Math.Min(3840, maxWidth));
+			if (srcW > targetMax)
+			{
+				int dstW = targetMax;
+				int dstH = Math.Max(1, (int)Math.Round((double)srcH * dstW / srcW));
+				if (_scaled == null || _scaled.Width != dstW || _scaled.Height != dstH)
+				{
+					_scaled?.Dispose();
+					_scaled = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb);
+				}
+				using (Graphics sg = Graphics.FromImage(_scaled))
+				{
+					sg.CompositingMode = CompositingMode.SourceCopy;
+					sg.CompositingQuality = CompositingQuality.HighSpeed;
+					sg.InterpolationMode = InterpolationMode.Low;
+					sg.SmoothingMode = SmoothingMode.None;
+					sg.PixelOffsetMode = PixelOffsetMode.Half;
+					sg.DrawImage(_raw, 0, 0, dstW, dstH);
+				}
+				toEncode = _scaled;
+			}
+
+			_ms.SetLength(0);
+			if (JpegCodec != null)
+			{
+				using var ep = new EncoderParameters(1);
+				ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, Math.Max(40L, Math.Min(95L, quality)));
+				toEncode.Save(_ms, JpegCodec, ep);
+			}
+			else
+			{
+				toEncode.Save(_ms, ImageFormat.Jpeg);
+			}
+			return _ms.ToArray();
+		}
+
+		public void Dispose()
+		{
+			_raw?.Dispose();
+			_raw = null;
+			_scaled?.Dispose();
+			_scaled = null;
+			_ms.Dispose();
+		}
+	}
 
 	/// <summary>Locates the primary visible Wallpaper Engine render window (excluding foreground apps).</summary>
 	public static IntPtr FindRenderWindow()
@@ -110,7 +209,6 @@ internal static class DesktopWallpaperCapture
 				return;
 			}
 			long area = (long)w * ht;
-			// Prefer a window near (0,0) when areas tie (primary monitor)
 			bool primaryBonus = Math.Abs(r.Left) < 64 && Math.Abs(r.Top) < 64;
 			if (underDesktopHost)
 			{
@@ -149,83 +247,6 @@ internal static class DesktopWallpaperCapture
 	public static bool IsValidWindow(IntPtr hWnd)
 	{
 		return hWnd != IntPtr.Zero && IsWindow(hWnd) && IsWindowVisible(hWnd);
-	}
-
-	/// <summary>Captures a single JPEG frame from the Wallpaper Engine render window.</summary>
-	public static byte[] CaptureJpeg(IntPtr hWnd, int maxWidth, int quality, out bool looksBlack)
-	{
-		looksBlack = false;
-		if (!IsValidWindow(hWnd) || !GetWindowRect(hWnd, out RECT r))
-		{
-			return null;
-		}
-		int srcW = r.Right - r.Left;
-		int srcH = r.Bottom - r.Top;
-		if (srcW < 64 || srcH < 64)
-		{
-			return null;
-		}
-
-		using var raw = new Bitmap(srcW, srcH, PixelFormat.Format32bppRgb);
-		bool ok;
-		using (Graphics g = Graphics.FromImage(raw))
-		{
-			IntPtr hdc = g.GetHdc();
-			try
-			{
-				ok = PrintWindow(hWnd, hdc, PwRenderFullContent);
-			}
-			finally
-			{
-				g.ReleaseHdc(hdc);
-			}
-		}
-		if (!ok)
-		{
-			return null;
-		}
-
-		looksBlack = SampleIsAllBlack(raw);
-
-		Bitmap toEncode = raw;
-		Bitmap scaled = null;
-		try
-		{
-			int targetMax = Math.Max(640, Math.Min(3840, maxWidth));
-			if (srcW > targetMax)
-			{
-				int dstW = targetMax;
-				int dstH = Math.Max(1, (int)Math.Round((double)srcH * dstW / srcW));
-				scaled = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb);
-				using (Graphics sg = Graphics.FromImage(scaled))
-				{
-					sg.CompositingMode = CompositingMode.SourceCopy;
-					sg.CompositingQuality = CompositingQuality.HighSpeed;
-					sg.InterpolationMode = InterpolationMode.Bilinear;
-					sg.SmoothingMode = SmoothingMode.None;
-					sg.PixelOffsetMode = PixelOffsetMode.Half;
-					sg.DrawImage(raw, 0, 0, dstW, dstH);
-				}
-				toEncode = scaled;
-			}
-
-			using var ms = new MemoryStream(131072);
-			if (JpegCodec != null)
-			{
-				using var ep = new EncoderParameters(1);
-				ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, Math.Max(40L, Math.Min(95L, quality)));
-				toEncode.Save(ms, JpegCodec, ep);
-			}
-			else
-			{
-				toEncode.Save(ms, ImageFormat.Jpeg);
-			}
-			return ms.ToArray();
-		}
-		finally
-		{
-			scaled?.Dispose();
-		}
 	}
 
 	private static bool SampleIsAllBlack(Bitmap bmp)

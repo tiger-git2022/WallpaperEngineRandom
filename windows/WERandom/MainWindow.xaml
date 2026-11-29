@@ -353,24 +353,46 @@
                                             <TextBlock Text="本地直出：省电 60fps（进度独立）；桌面实时镜像：帧级同步桌面（含场景/网页，需 WE 后台保持运行）" Style="{StaticResource Muted}" TextWrapping="Wrap" MaxWidth="460"/>
                                         </StackPanel>
                                     </ui:CardControl.Header>
-                                    <ComboBox x:Name="BgVideoSyncMode" MinWidth="220">
+                                    <ComboBox x:Name="BgVideoSyncMode" MinWidth="220" SelectionChanged="BgVideoSyncMode_Changed">
                                         <ComboBoxItem Content="本地视频直出（省电）"/>
                                         <ComboBoxItem Content="桌面实时镜像（帧级同步）"/>
                                     </ComboBox>
                                 </ui:CardControl>
-                                <ui:CardControl Icon="{ui:SymbolIcon Gauge24}">
-                                    <ui:CardControl.Header>
-                                        <StackPanel>
-                                            <TextBlock Text="桌面镜像帧率 / 最大宽度 / 画质"/>
-                                            <TextBlock Text="仅「桌面实时镜像」模式生效；调低帧率或宽度可显著降低 CPU 占用" Style="{StaticResource Muted}"/>
+                                <StackPanel x:Name="BgVideoStreamPanel" Visibility="Collapsed">
+                                    <ui:CardControl Icon="{ui:SymbolIcon Gauge24}">
+                                        <ui:CardControl.Header>
+                                            <StackPanel>
+                                                <TextBlock Text="桌面镜像目标帧率"/>
+                                                <TextBlock Text="实际帧率受 4K 抓帧与 JPEG 编码耗时限制，状态栏会显示实测帧率" Style="{StaticResource Muted}"/>
+                                            </StackPanel>
+                                        </ui:CardControl.Header>
+                                        <StackPanel Orientation="Horizontal">
+                                            <Slider x:Name="BgVideoStreamFpsSlider" Width="200" Minimum="5" Maximum="60" SmallChange="1" LargeChange="5"
+                                                    IsSnapToTickEnabled="True" TickFrequency="1" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                            <TextBlock x:Name="BgVideoStreamFpsText" Width="64" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
                                         </StackPanel>
-                                    </ui:CardControl.Header>
-                                    <StackPanel Orientation="Horizontal">
-                                        <ui:NumberBox x:Name="BgVideoStreamFps" Minimum="5" Maximum="60" SmallChange="5" Width="92" Margin="0,0,6,0" MaxDecimalPlaces="0" PlaceholderText="fps"/>
-                                        <ui:NumberBox x:Name="BgVideoStreamWidth" Minimum="640" Maximum="3840" SmallChange="160" Width="106" Margin="0,0,6,0" MaxDecimalPlaces="0" PlaceholderText="宽px"/>
-                                        <ui:NumberBox x:Name="BgVideoStreamQuality" Minimum="40" Maximum="95" SmallChange="5" Width="92" MaxDecimalPlaces="0" PlaceholderText="画质"/>
-                                    </StackPanel>
-                                </ui:CardControl>
+                                    </ui:CardControl>
+                                    <ui:CardControl Icon="{ui:SymbolIcon FullScreenMaximize24}">
+                                        <ui:CardControl.Header>
+                                            <StackPanel>
+                                                <TextBlock Text="桌面镜像最大宽度"/>
+                                                <TextBlock Text="宽度越小编码越快、帧率越高（推荐 1280 px）" Style="{StaticResource Muted}"/>
+                                            </StackPanel>
+                                        </ui:CardControl.Header>
+                                        <StackPanel Orientation="Horizontal">
+                                            <Slider x:Name="BgVideoStreamWidthSlider" Width="200" Minimum="640" Maximum="2560" SmallChange="80" LargeChange="320"
+                                                    IsSnapToTickEnabled="True" TickFrequency="80" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                            <TextBlock x:Name="BgVideoStreamWidthText" Width="64" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                        </StackPanel>
+                                    </ui:CardControl>
+                                    <ui:CardControl Icon="{ui:SymbolIcon Image24}" Header="桌面镜像画质">
+                                        <StackPanel Orientation="Horizontal">
+                                            <Slider x:Name="BgVideoStreamQualitySlider" Width="200" Minimum="40" Maximum="95" SmallChange="5" LargeChange="10"
+                                                    IsSnapToTickEnabled="True" TickFrequency="5" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                            <TextBlock x:Name="BgVideoStreamQualityText" Width="64" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                        </StackPanel>
+                                    </ui:CardControl>
+                                </StackPanel>
                                 <ui:CardControl Icon="{ui:SymbolIcon Globe24}">
                                     <ui:CardControl.Header>
                                         <StackPanel>

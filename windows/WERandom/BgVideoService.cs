@@ -94,6 +94,7 @@ public sealed class BgVideoService : IDisposable
 	private string _lastError = "";
 	private string _listenError = "";
 	private string _streamWarning = "";
+	private double _actualStreamFps;
 	private string _watchedConfigDir = "";
 	private int _streamSessionId;
 	private int _refreshingFlag;
@@ -133,7 +134,10 @@ public sealed class BgVideoService : IDisposable
 				{
 					string warn = string.IsNullOrEmpty(_streamWarning) ? "" : " · " + _streamWarning;
 					string title = _desktop != null && !string.IsNullOrEmpty(_desktop.Title) ? " · " + _desktop.Title : "";
-					return "运行中（桌面实时镜像 " + _engine.Cfg.BgVideoStreamFps + "fps）· " + addr + title + warn;
+					string fpsText = _actualStreamFps > 0.5
+						? ("实际 " + _actualStreamFps.ToString("0.0", CultureInfo.InvariantCulture) + " / 目标 " + _engine.Cfg.BgVideoStreamFps + " fps")
+						: ("目标 " + _engine.Cfg.BgVideoStreamFps + " fps，等待前端连接");
+					return "运行中（桌面实时镜像 · " + fpsText + "）· " + addr + title + warn;
 				}
 				if (_active != null)
 				{
@@ -1944,72 +1948,100 @@ public sealed class BgVideoService : IDisposable
 		IntPtr hwnd = IntPtr.Zero;
 		long lastFindTicks = 0;
 		int blackStreak = 0;
+		int framesInSec = 0;
+		long fpsWindowStart = UtcNowMs();
 		var sw = new System.Diagnostics.Stopwatch();
-		while (_running && IsDesktopStreamMode())
+		using var captureSession = new DesktopWallpaperCapture.Session();
+		try
 		{
-			sw.Restart();
-			int fps = Math.Min(60, Math.Max(5, _engine.Cfg.BgVideoStreamFps));
-			int maxW = Math.Min(3840, Math.Max(640, _engine.Cfg.BgVideoStreamMaxWidth));
-			int quality = Math.Min(95, Math.Max(40, _engine.Cfg.BgVideoStreamQuality));
-			int intervalMs = Math.Max(15, 1000 / fps);
-
-			long nowMs = UtcNowMs();
-			if (!DesktopWallpaperCapture.IsValidWindow(hwnd) && nowMs - lastFindTicks >= 1500)
+			while (_running && IsDesktopStreamMode())
 			{
-				lastFindTicks = nowMs;
-				hwnd = DesktopWallpaperCapture.FindRenderWindow();
+				sw.Restart();
+				int fps = Math.Min(60, Math.Max(5, _engine.Cfg.BgVideoStreamFps));
+				int maxW = Math.Min(3840, Math.Max(640, _engine.Cfg.BgVideoStreamMaxWidth));
+				int quality = Math.Min(95, Math.Max(40, _engine.Cfg.BgVideoStreamQuality));
+				int intervalMs = Math.Max(15, 1000 / fps);
+
+				long nowMs = UtcNowMs();
+				if (!DesktopWallpaperCapture.IsValidWindow(hwnd) && nowMs - lastFindTicks >= 1500)
+				{
+					lastFindTicks = nowMs;
+					hwnd = DesktopWallpaperCapture.FindRenderWindow();
+					if (hwnd == IntPtr.Zero)
+					{
+						SetStreamWarning("未找到 Wallpaper Engine 渲染窗口（请确认 WE 正在运行）");
+					}
+					else
+					{
+						SetStreamWarning("");
+					}
+				}
+
 				if (hwnd == IntPtr.Zero)
 				{
-					SetStreamWarning("未找到 Wallpaper Engine 渲染窗口（请确认 WE 正在运行）");
+					Thread.Sleep(500);
+					continue;
 				}
-				else
+
+				byte[] jpeg = captureSession.CaptureJpeg(hwnd, maxW, quality, out bool looksBlack);
+				if (jpeg == null || jpeg.Length == 0)
 				{
+					hwnd = IntPtr.Zero;
+					Thread.Sleep(300);
+					continue;
+				}
+
+				if (looksBlack)
+				{
+					blackStreak++;
+					if (blackStreak >= 3)
+					{
+						SetStreamWarning("连续抓到黑帧：请检查 WE 后台是否设为「保持运行」，或切回本地直出模式");
+					}
+				}
+				else if (blackStreak > 0)
+				{
+					blackStreak = 0;
 					SetStreamWarning("");
 				}
-			}
 
-			if (hwnd == IntPtr.Zero)
-			{
-				Thread.Sleep(500);
-				continue;
-			}
+				string partHead = "--werandomframe\r\nContent-Type: image/jpeg\r\nContent-Length: "
+					+ jpeg.Length.ToString(CultureInfo.InvariantCulture) + "\r\n\r\n";
+				byte[] partBytes = Encoding.ASCII.GetBytes(partHead);
+				stream.Write(partBytes, 0, partBytes.Length);
+				stream.Write(jpeg, 0, jpeg.Length);
+				stream.Write(new byte[] { 13, 10 }, 0, 2);
+				stream.Flush();
 
-			byte[] jpeg = DesktopWallpaperCapture.CaptureJpeg(hwnd, maxW, quality, out bool looksBlack);
-			if (jpeg == null || jpeg.Length == 0)
-			{
-				hwnd = IntPtr.Zero;
-				Thread.Sleep(300);
-				continue;
-			}
-
-			if (looksBlack)
-			{
-				blackStreak++;
-				if (blackStreak == fps * 3)
+				framesInSec++;
+				long tNow = UtcNowMs();
+				if (tNow - fpsWindowStart >= 2000)
 				{
-					SetStreamWarning("连续抓到黑帧：请检查 WE 后台是否设为「保持运行」，或切回本地直出模式");
+					double measured = framesInSec * 1000.0 / Math.Max(1, tNow - fpsWindowStart);
+					framesInSec = 0;
+					fpsWindowStart = tNow;
+					lock (_stateLock)
+					{
+						_actualStreamFps = measured;
+					}
+					RaiseStateChanged();
+				}
+
+				int elapsed = (int)sw.ElapsedMilliseconds;
+				int sleep = intervalMs - elapsed;
+				if (sleep > 2)
+				{
+					Thread.Sleep(sleep);
 				}
 			}
-			else if (blackStreak > 0)
+		}
+		finally
+		{
+			lock (_stateLock)
 			{
-				blackStreak = 0;
-				SetStreamWarning("");
+				_actualStreamFps = 0;
 			}
-
-			string partHead = "--werandomframe\r\nContent-Type: image/jpeg\r\nContent-Length: "
-				+ jpeg.Length.ToString(CultureInfo.InvariantCulture) + "\r\n\r\n";
-			byte[] partBytes = Encoding.ASCII.GetBytes(partHead);
-			stream.Write(partBytes, 0, partBytes.Length);
-			stream.Write(jpeg, 0, jpeg.Length);
-			stream.Write(new byte[] { 13, 10 }, 0, 2);
-			stream.Flush();
-
-			int elapsed = (int)sw.ElapsedMilliseconds;
-			int sleep = intervalMs - elapsed;
-			if (sleep > 2)
-			{
-				Thread.Sleep(sleep);
-			}
+			RaiseStateChanged();
 		}
 	}
 

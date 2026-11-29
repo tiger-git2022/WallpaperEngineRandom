@@ -305,9 +305,10 @@ public partial class MainWindow : FluentWindow
 			Config cfg = _engine.Cfg;
 			BgVideoEnabled.IsChecked = cfg.BgVideoEnabled;
 			BgVideoSyncMode.SelectedIndex = cfg.BgVideoSyncMode == "desktop_stream" ? 1 : 0;
-			BgVideoStreamFps.Value = Math.Min(60, Math.Max(5, cfg.BgVideoStreamFps));
-			BgVideoStreamWidth.Value = Math.Min(3840, Math.Max(640, cfg.BgVideoStreamMaxWidth));
-			BgVideoStreamQuality.Value = Math.Min(95, Math.Max(40, cfg.BgVideoStreamQuality));
+			BgVideoStreamFpsSlider.Value = Math.Min(60, Math.Max(5, cfg.BgVideoStreamFps));
+			BgVideoStreamWidthSlider.Value = Math.Min(2560, Math.Max(640, cfg.BgVideoStreamMaxWidth));
+			BgVideoStreamQualitySlider.Value = Math.Min(95, Math.Max(40, cfg.BgVideoStreamQuality));
+			BgVideoStreamPanel.Visibility = BgVideoSyncMode.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
 			BgVideoPort.Value = BgVideoService.ClampPort(cfg.BgVideoPort);
 			BgVideoBlurSlider.Value = Math.Min(40, Math.Max(0, cfg.BgVideoBlurPx));
 			BgVideoBrightSlider.Value = Math.Min(200, Math.Max(10, Math.Round(cfg.BgVideoBrightness * 100.0)));
@@ -329,11 +330,22 @@ public partial class MainWindow : FluentWindow
 
 	private void UpdateBgVideoSliderLabels()
 	{
+		BgVideoStreamFpsText.Text = ((int)Math.Round(BgVideoStreamFpsSlider.Value)) + " fps";
+		BgVideoStreamWidthText.Text = ((int)Math.Round(BgVideoStreamWidthSlider.Value)) + " px";
+		BgVideoStreamQualityText.Text = ((int)Math.Round(BgVideoStreamQualitySlider.Value)) + "%";
 		BgVideoBlurText.Text = BgVideoBlurSlider.Value.ToString("0.#", CultureInfo.InvariantCulture) + " px";
 		BgVideoBrightText.Text = ((int)Math.Round(BgVideoBrightSlider.Value)) + "%";
 		BgVideoCanvasText.Text = ((int)Math.Round(BgVideoCanvasSlider.Value)) + "%";
 		BgVideoSidebarText.Text = ((int)Math.Round(BgVideoSidebarSlider.Value)) + "%";
 		BgVideoCardText.Text = ((int)Math.Round(BgVideoCardSlider.Value)) + "%";
+	}
+
+	private void BgVideoSyncMode_Changed(object sender, SelectionChangedEventArgs e)
+	{
+		if (BgVideoStreamPanel != null)
+		{
+			BgVideoStreamPanel.Visibility = BgVideoSyncMode.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+		}
 	}
 
 	private void BgVideoSlider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
@@ -343,6 +355,9 @@ public partial class MainWindow : FluentWindow
 			return;
 		}
 		Config cfg = _engine.Cfg;
+		cfg.BgVideoStreamFps = Math.Min(60, Math.Max(5, (int)Math.Round(BgVideoStreamFpsSlider.Value)));
+		cfg.BgVideoStreamMaxWidth = Math.Min(2560, Math.Max(640, (int)Math.Round(BgVideoStreamWidthSlider.Value)));
+		cfg.BgVideoStreamQuality = Math.Min(95, Math.Max(40, (int)Math.Round(BgVideoStreamQualitySlider.Value)));
 		cfg.BgVideoBlurPx = Math.Round(BgVideoBlurSlider.Value, 1);
 		cfg.BgVideoBrightness = Math.Round(BgVideoBrightSlider.Value / 100.0, 2);
 		cfg.BgVideoCanvasAlpha = Math.Round(BgVideoCanvasSlider.Value / 100.0, 2);
@@ -887,9 +902,9 @@ public partial class MainWindow : FluentWindow
 		cfg.OlderWeight = Older.Value ?? 0;
 		cfg.BgVideoEnabled = BgVideoEnabled.IsChecked == true;
 		cfg.BgVideoSyncMode = BgVideoSyncMode.SelectedIndex == 1 ? "desktop_stream" : "direct";
-		cfg.BgVideoStreamFps = Math.Min(60, Math.Max(5, (int)(BgVideoStreamFps.Value ?? cfg.BgVideoStreamFps)));
-		cfg.BgVideoStreamMaxWidth = Math.Min(3840, Math.Max(640, (int)(BgVideoStreamWidth.Value ?? cfg.BgVideoStreamMaxWidth)));
-		cfg.BgVideoStreamQuality = Math.Min(95, Math.Max(40, (int)(BgVideoStreamQuality.Value ?? cfg.BgVideoStreamQuality)));
+		cfg.BgVideoStreamFps = Math.Min(60, Math.Max(5, (int)Math.Round(BgVideoStreamFpsSlider.Value)));
+		cfg.BgVideoStreamMaxWidth = Math.Min(2560, Math.Max(640, (int)Math.Round(BgVideoStreamWidthSlider.Value)));
+		cfg.BgVideoStreamQuality = Math.Min(95, Math.Max(40, (int)Math.Round(BgVideoStreamQualitySlider.Value)));
 		cfg.BgVideoPort = BgVideoService.ClampPort((int)(BgVideoPort.Value ?? cfg.BgVideoPort));
 		cfg.BgVideoBlurPx = Math.Round(BgVideoBlurSlider.Value, 1);
 		cfg.BgVideoBrightness = Math.Round(BgVideoBrightSlider.Value / 100.0, 2);
