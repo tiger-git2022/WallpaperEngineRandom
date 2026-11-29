@@ -28,6 +28,7 @@ public sealed class BgVideoService : IDisposable
 	{
 		public string Id;
 		public string Title;
+		public string Type = "video";
 		public string VideoPath;
 		public string PreviewPath;
 		public string Url;
@@ -92,7 +93,9 @@ public sealed class BgVideoService : IDisposable
 	private string _lastCurrentJson = "";
 	private string _lastError = "";
 	private string _listenError = "";
+	private string _streamWarning = "";
 	private string _watchedConfigDir = "";
+	private int _streamSessionId;
 	private int _refreshingFlag;
 	private int _refreshQueuedFlag;
 
@@ -126,6 +129,12 @@ public sealed class BgVideoService : IDisposable
 					return "未运行";
 				}
 				string addr = "http://127.0.0.1:" + _listeningPort;
+				if (IsDesktopStreamMode())
+				{
+					string warn = string.IsNullOrEmpty(_streamWarning) ? "" : " · " + _streamWarning;
+					string title = _desktop != null && !string.IsNullOrEmpty(_desktop.Title) ? " · " + _desktop.Title : "";
+					return "运行中（桌面实时镜像 " + _engine.Cfg.BgVideoStreamFps + "fps）· " + addr + title + warn;
+				}
 				if (_active != null)
 				{
 					string extra = _desktop != null && _desktop.Skipped ? "（桌面当前为 " + _desktop.Type + "，已跳过）" : "";
@@ -236,10 +245,24 @@ public sealed class BgVideoService : IDisposable
 		lock (_stateLock)
 		{
 			_lastUnsupportedDesktopKey = "";
+			_streamWarning = "";
+			if (IsDesktopStreamMode())
+			{
+				_streamSessionId++;
+			}
+		}
+		if (!IsDesktopStreamMode())
+		{
+			CloseAllMediaSockets();
 		}
 		BroadcastSettings();
 		RefreshAsync();
 		RaiseStateChanged();
+	}
+
+	private bool IsDesktopStreamMode()
+	{
+		return string.Equals(_engine.Cfg.BgVideoSyncMode, "desktop_stream", StringComparison.OrdinalIgnoreCase);
 	}
 
 	/// <summary>Picks a random valid video wallpaper from the local library and broadcasts it over SSE.</summary>
@@ -685,12 +708,19 @@ public sealed class BgVideoService : IDisposable
 			string onUnsupported = _engine.Cfg.BgVideoOnUnsupported ?? "keep_last";
 			bool needRandom = false;
 			HashSet<string> avoidForRandom = null;
+			bool desktopStreamMode = IsDesktopStreamMode();
 			lock (_stateLock)
 			{
 				_desktop = desktop;
 				_lastError = "";
 
-				if (valid)
+				if (desktopStreamMode)
+				{
+					_lastUnsupportedDesktopKey = "";
+					desktop.Skipped = false;
+					ActivateStreamLocked(desktop);
+				}
+				else if (valid)
 				{
 					_lastUnsupportedDesktopKey = "";
 					ActivateLocked(id, title, videoPath, previewPath);
@@ -1232,6 +1262,7 @@ public sealed class BgVideoService : IDisposable
 		{
 			Id = id,
 			Title = string.IsNullOrEmpty(title) ? id : title,
+			Type = "video",
 			VideoPath = videoPath,
 			PreviewPath = _media[nextRev].PreviewPath,
 			Url = baseUrl + "/media/" + nextRev + "/video",
@@ -1239,6 +1270,37 @@ public sealed class BgVideoService : IDisposable
 			UpdatedAt = UtcNowMs(),
 			MtimeTicks = fi.LastWriteTimeUtc.Ticks,
 			FileSize = fi.Length
+		};
+	}
+
+	private void ActivateStreamLocked(DesktopInfo desktop)
+	{
+		if (_streamSessionId <= 0)
+		{
+			_streamSessionId = 1;
+		}
+		string streamUrl = "http://127.0.0.1:" + _listeningPort + "/stream/desktop?m=" + _streamSessionId;
+		string id = desktop != null && !string.IsNullOrEmpty(desktop.Id) ? desktop.Id : "desktop-live";
+		string title = desktop != null && !string.IsNullOrEmpty(desktop.Title) ? desktop.Title : "桌面实时镜像";
+		if (_active != null && _active.Type == "stream" && _active.Url == streamUrl)
+		{
+			// Keep the live MJPEG stream running smoothly without reconnecting on wallpaper switches
+			_active.Id = id;
+			_active.Title = title;
+			return;
+		}
+		int nextRev = _revision + 1;
+		_revision = nextRev;
+		_active = new ActiveInfo
+		{
+			Id = id,
+			Title = title,
+			Type = "stream",
+			VideoPath = null,
+			PreviewPath = null,
+			Url = streamUrl,
+			PreviewUrl = null,
+			UpdatedAt = UtcNowMs()
 		};
 	}
 
@@ -1258,7 +1320,7 @@ public sealed class BgVideoService : IDisposable
 			JObj a = new JObj();
 			a["id"] = _active.Id;
 			a["title"] = _active.Title;
-			a["type"] = "video";
+			a["type"] = string.IsNullOrEmpty(_active.Type) ? "video" : _active.Type;
 			a["url"] = _active.Url;
 			a["previewUrl"] = _active.PreviewUrl;
 			a["updatedAt"] = _active.UpdatedAt;
@@ -1296,6 +1358,10 @@ public sealed class BgVideoService : IDisposable
 		o["port"] = ClampPort(cfg.BgVideoPort);
 		o["onUnsupported"] = (cfg.BgVideoOnUnsupported == "hide" || cfg.BgVideoOnUnsupported == "random_video") ? cfg.BgVideoOnUnsupported : "keep_last";
 		o["onDecodeError"] = (cfg.BgVideoOnDecodeError == "preview" || cfg.BgVideoOnDecodeError == "random_video") ? cfg.BgVideoOnDecodeError : "keep_last";
+		o["syncMode"] = cfg.BgVideoSyncMode == "desktop_stream" ? "desktop_stream" : "direct";
+		o["streamFps"] = Math.Min(60, Math.Max(5, cfg.BgVideoStreamFps));
+		o["streamMaxWidth"] = Math.Min(3840, Math.Max(640, cfg.BgVideoStreamMaxWidth));
+		o["streamQuality"] = Math.Min(95, Math.Max(40, cfg.BgVideoStreamQuality));
 		o["blurPx"] = Math.Round(cfg.BgVideoBlurPx, 2);
 		o["brightness"] = Math.Round(cfg.BgVideoBrightness, 3);
 		o["canvasAlpha"] = Math.Round(cfg.BgVideoCanvasAlpha, 3);
@@ -1454,6 +1520,27 @@ public sealed class BgVideoService : IDisposable
 				return;
 			}
 
+			if (pathname == "/stream/desktop" && method == "GET")
+			{
+				client.SendTimeout = 10000;
+				lock (_mediaSocketsLock)
+				{
+					_mediaSockets.Add(client);
+				}
+				try
+				{
+					ServeDesktopMjpeg(stream, corsHeaders);
+				}
+				finally
+				{
+					lock (_mediaSocketsLock)
+					{
+						_mediaSockets.Remove(client);
+					}
+				}
+				return;
+			}
+
 			if (pathname == "/api/events" && method == "GET")
 			{
 				keepOpenForSse = true;
@@ -1559,6 +1646,55 @@ public sealed class BgVideoService : IDisposable
 					throw new Exception("设置项格式或范围无效：onDecodeError");
 				}
 				cfg.BgVideoOnDecodeError = v;
+			}
+			if (patch.Has("syncMode"))
+			{
+				string v = patch.Str("syncMode");
+				if (v != "direct" && v != "desktop_stream")
+				{
+					throw new Exception("设置项格式或范围无效：syncMode");
+				}
+				cfg.BgVideoSyncMode = v;
+				lock (_stateLock)
+				{
+					_streamWarning = "";
+					if (v == "desktop_stream")
+					{
+						_streamSessionId++;
+					}
+				}
+				if (v != "desktop_stream")
+				{
+					CloseAllMediaSockets();
+				}
+				needRefresh = true;
+			}
+			if (patch.Has("streamFps"))
+			{
+				int v = patch.Int("streamFps", -1);
+				if (v < 5 || v > 60)
+				{
+					throw new Exception("设置项格式或范围无效：streamFps");
+				}
+				cfg.BgVideoStreamFps = v;
+			}
+			if (patch.Has("streamMaxWidth"))
+			{
+				int v = patch.Int("streamMaxWidth", -1);
+				if (v < 640 || v > 3840)
+				{
+					throw new Exception("设置项格式或范围无效：streamMaxWidth");
+				}
+				cfg.BgVideoStreamMaxWidth = v;
+			}
+			if (patch.Has("streamQuality"))
+			{
+				int v = patch.Int("streamQuality", -1);
+				if (v < 40 || v > 95)
+				{
+					throw new Exception("设置项格式或范围无效：streamQuality");
+				}
+				cfg.BgVideoStreamQuality = v;
 			}
 			if (patch.Has("blurPx"))
 			{
@@ -1786,6 +1922,112 @@ public sealed class BgVideoService : IDisposable
 		c.Closed = true;
 		try { c.Stream?.Dispose(); } catch { }
 		try { c.Tcp?.Close(); } catch { }
+	}
+
+	private void ServeDesktopMjpeg(NetworkStream stream, string corsHeaders)
+	{
+		if (!IsDesktopStreamMode())
+		{
+			WriteJson(stream, "GET", "409 Conflict", corsHeaders, "{\"error\":\"当前未启用桌面实时镜像模式\"}");
+			return;
+		}
+		string head = "HTTP/1.1 200 OK\r\n"
+			+ corsHeaders
+			+ "Content-Type: multipart/x-mixed-replace; boundary=werandomframe\r\n"
+			+ "Cache-Control: no-cache, no-store\r\n"
+			+ "Pragma: no-cache\r\n"
+			+ "Connection: close\r\n\r\n";
+		byte[] headBytes = Encoding.ASCII.GetBytes(head);
+		stream.Write(headBytes, 0, headBytes.Length);
+		stream.Flush();
+
+		IntPtr hwnd = IntPtr.Zero;
+		long lastFindTicks = 0;
+		int blackStreak = 0;
+		var sw = new System.Diagnostics.Stopwatch();
+		while (_running && IsDesktopStreamMode())
+		{
+			sw.Restart();
+			int fps = Math.Min(60, Math.Max(5, _engine.Cfg.BgVideoStreamFps));
+			int maxW = Math.Min(3840, Math.Max(640, _engine.Cfg.BgVideoStreamMaxWidth));
+			int quality = Math.Min(95, Math.Max(40, _engine.Cfg.BgVideoStreamQuality));
+			int intervalMs = Math.Max(15, 1000 / fps);
+
+			long nowMs = UtcNowMs();
+			if (!DesktopWallpaperCapture.IsValidWindow(hwnd) && nowMs - lastFindTicks >= 1500)
+			{
+				lastFindTicks = nowMs;
+				hwnd = DesktopWallpaperCapture.FindRenderWindow();
+				if (hwnd == IntPtr.Zero)
+				{
+					SetStreamWarning("未找到 Wallpaper Engine 渲染窗口（请确认 WE 正在运行）");
+				}
+				else
+				{
+					SetStreamWarning("");
+				}
+			}
+
+			if (hwnd == IntPtr.Zero)
+			{
+				Thread.Sleep(500);
+				continue;
+			}
+
+			byte[] jpeg = DesktopWallpaperCapture.CaptureJpeg(hwnd, maxW, quality, out bool looksBlack);
+			if (jpeg == null || jpeg.Length == 0)
+			{
+				hwnd = IntPtr.Zero;
+				Thread.Sleep(300);
+				continue;
+			}
+
+			if (looksBlack)
+			{
+				blackStreak++;
+				if (blackStreak == fps * 3)
+				{
+					SetStreamWarning("连续抓到黑帧：请检查 WE 后台是否设为「保持运行」，或切回本地直出模式");
+				}
+			}
+			else if (blackStreak > 0)
+			{
+				blackStreak = 0;
+				SetStreamWarning("");
+			}
+
+			string partHead = "--werandomframe\r\nContent-Type: image/jpeg\r\nContent-Length: "
+				+ jpeg.Length.ToString(CultureInfo.InvariantCulture) + "\r\n\r\n";
+			byte[] partBytes = Encoding.ASCII.GetBytes(partHead);
+			stream.Write(partBytes, 0, partBytes.Length);
+			stream.Write(jpeg, 0, jpeg.Length);
+			stream.Write(new byte[] { 13, 10 }, 0, 2);
+			stream.Flush();
+
+			int elapsed = (int)sw.ElapsedMilliseconds;
+			int sleep = intervalMs - elapsed;
+			if (sleep > 2)
+			{
+				Thread.Sleep(sleep);
+			}
+		}
+	}
+
+	private void SetStreamWarning(string warning)
+	{
+		bool changed = false;
+		lock (_stateLock)
+		{
+			if (_streamWarning != warning)
+			{
+				_streamWarning = warning;
+				changed = true;
+			}
+		}
+		if (changed)
+		{
+			RaiseStateChanged();
+		}
 	}
 
 	private void ServeMediaFile(NetworkStream stream, string method, string corsHeaders, string filePath, string rangeHeader)

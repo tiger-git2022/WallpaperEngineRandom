@@ -304,6 +304,10 @@ public partial class MainWindow : FluentWindow
 		{
 			Config cfg = _engine.Cfg;
 			BgVideoEnabled.IsChecked = cfg.BgVideoEnabled;
+			BgVideoSyncMode.SelectedIndex = cfg.BgVideoSyncMode == "desktop_stream" ? 1 : 0;
+			BgVideoStreamFps.Value = Math.Min(60, Math.Max(5, cfg.BgVideoStreamFps));
+			BgVideoStreamWidth.Value = Math.Min(3840, Math.Max(640, cfg.BgVideoStreamMaxWidth));
+			BgVideoStreamQuality.Value = Math.Min(95, Math.Max(40, cfg.BgVideoStreamQuality));
 			BgVideoPort.Value = BgVideoService.ClampPort(cfg.BgVideoPort);
 			BgVideoBlurSlider.Value = Math.Min(40, Math.Max(0, cfg.BgVideoBlurPx));
 			BgVideoBrightSlider.Value = Math.Min(200, Math.Max(10, Math.Round(cfg.BgVideoBrightness * 100.0)));
@@ -882,6 +886,10 @@ public partial class MainWindow : FluentWindow
 		cfg.Tiers = tiers.OrderBy(t => t.MaxMonths).ToList();
 		cfg.OlderWeight = Older.Value ?? 0;
 		cfg.BgVideoEnabled = BgVideoEnabled.IsChecked == true;
+		cfg.BgVideoSyncMode = BgVideoSyncMode.SelectedIndex == 1 ? "desktop_stream" : "direct";
+		cfg.BgVideoStreamFps = Math.Min(60, Math.Max(5, (int)(BgVideoStreamFps.Value ?? cfg.BgVideoStreamFps)));
+		cfg.BgVideoStreamMaxWidth = Math.Min(3840, Math.Max(640, (int)(BgVideoStreamWidth.Value ?? cfg.BgVideoStreamMaxWidth)));
+		cfg.BgVideoStreamQuality = Math.Min(95, Math.Max(40, (int)(BgVideoStreamQuality.Value ?? cfg.BgVideoStreamQuality)));
 		cfg.BgVideoPort = BgVideoService.ClampPort((int)(BgVideoPort.Value ?? cfg.BgVideoPort));
 		cfg.BgVideoBlurPx = Math.Round(BgVideoBlurSlider.Value, 1);
 		cfg.BgVideoBrightness = Math.Round(BgVideoBrightSlider.Value / 100.0, 2);

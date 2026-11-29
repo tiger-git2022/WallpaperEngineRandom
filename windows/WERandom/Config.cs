@@ -75,6 +75,15 @@ public class Config
 	/// <summary>"keep_last" | "random_video" | "preview" when browser fails to decode a video.</summary>
 	public string BgVideoOnDecodeError = "keep_last";
 
+	/// <summary>"direct" (local .mp4 stream) | "desktop_stream" (live MJPEG capture of Wallpaper Engine window).</summary>
+	public string BgVideoSyncMode = "direct";
+
+	public int BgVideoStreamFps = 24;
+
+	public int BgVideoStreamMaxWidth = 1600;
+
+	public int BgVideoStreamQuality = 78;
+
 	public double BgVideoBlurPx = 3.0;
 
 	public double BgVideoBrightness = 0.9;
@@ -159,6 +168,11 @@ public class Config
 			config.BgVideoOnUnsupported = (onUnsup == "hide" || onUnsup == "random_video") ? onUnsup : "keep_last";
 			string onErr = bg.Str("onDecodeError", config.BgVideoOnDecodeError).ToLowerInvariant();
 			config.BgVideoOnDecodeError = (onErr == "preview" || onErr == "random_video") ? onErr : "keep_last";
+			string syncMode = bg.Str("syncMode", config.BgVideoSyncMode).ToLowerInvariant();
+			config.BgVideoSyncMode = syncMode == "desktop_stream" ? "desktop_stream" : "direct";
+			config.BgVideoStreamFps = Math.Min(60, Math.Max(5, bg.Int("streamFps", config.BgVideoStreamFps)));
+			config.BgVideoStreamMaxWidth = Math.Min(3840, Math.Max(640, bg.Int("streamMaxWidth", config.BgVideoStreamMaxWidth)));
+			config.BgVideoStreamQuality = Math.Min(95, Math.Max(40, bg.Int("streamQuality", config.BgVideoStreamQuality)));
 			config.BgVideoBlurPx = ClampDouble(bg.Num("blurPx", config.BgVideoBlurPx), 0.0, 40.0);
 			config.BgVideoBrightness = ClampDouble(bg.Num("brightness", config.BgVideoBrightness), 0.1, 2.0);
 			config.BgVideoCanvasAlpha = ClampDouble(bg.Num("canvasAlpha", config.BgVideoCanvasAlpha), 0.0, 1.0);
@@ -219,6 +233,10 @@ public class Config
 		bg["port"] = BgVideoService.ClampPort(BgVideoPort);
 		bg["onUnsupported"] = (BgVideoOnUnsupported == "hide" || BgVideoOnUnsupported == "random_video") ? BgVideoOnUnsupported : "keep_last";
 		bg["onDecodeError"] = (BgVideoOnDecodeError == "preview" || BgVideoOnDecodeError == "random_video") ? BgVideoOnDecodeError : "keep_last";
+		bg["syncMode"] = BgVideoSyncMode == "desktop_stream" ? "desktop_stream" : "direct";
+		bg["streamFps"] = Math.Min(60, Math.Max(5, BgVideoStreamFps));
+		bg["streamMaxWidth"] = Math.Min(3840, Math.Max(640, BgVideoStreamMaxWidth));
+		bg["streamQuality"] = Math.Min(95, Math.Max(40, BgVideoStreamQuality));
 		bg["blurPx"] = Math.Round(BgVideoBlurPx, 2);
 		bg["brightness"] = Math.Round(BgVideoBrightness, 3);
 		bg["canvasAlpha"] = Math.Round(BgVideoCanvasAlpha, 3);
