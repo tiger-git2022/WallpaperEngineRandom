@@ -1367,6 +1367,7 @@ public sealed class BgVideoService : IDisposable
 		o["streamMaxWidth"] = Math.Min(3840, Math.Max(640, cfg.BgVideoStreamMaxWidth));
 		o["streamQuality"] = Math.Min(95, Math.Max(40, cfg.BgVideoStreamQuality));
 		o["blurPx"] = Math.Round(cfg.BgVideoBlurPx, 2);
+		o["sidebarBlurPx"] = Math.Round(cfg.BgVideoSidebarBlurPx, 2);
 		o["brightness"] = Math.Round(cfg.BgVideoBrightness, 3);
 		o["canvasAlpha"] = Math.Round(cfg.BgVideoCanvasAlpha, 3);
 		o["sidebarAlpha"] = Math.Round(cfg.BgVideoSidebarAlpha, 3);
@@ -1708,6 +1709,15 @@ public sealed class BgVideoService : IDisposable
 					throw new Exception("设置项格式或范围无效：blurPx");
 				}
 				cfg.BgVideoBlurPx = v;
+			}
+			if (patch.Has("sidebarBlurPx"))
+			{
+				double v = patch.Num("sidebarBlurPx", -1);
+				if (double.IsNaN(v) || v < 0 || v > 40)
+				{
+					throw new Exception("设置项格式或范围无效：sidebarBlurPx");
+				}
+				cfg.BgVideoSidebarBlurPx = v;
 			}
 			if (patch.Has("brightness"))
 			{

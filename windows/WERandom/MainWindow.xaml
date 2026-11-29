@@ -409,6 +409,13 @@
                                         <TextBlock x:Name="BgVideoBlurText" Width="54" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
                                     </StackPanel>
                                 </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Blur24}" Header="侧栏模糊度">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Slider x:Name="BgVideoSidebarBlurSlider" Width="200" Minimum="0" Maximum="40" SmallChange="1" LargeChange="4"
+                                                IsSnapToTickEnabled="True" TickFrequency="1" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                        <TextBlock x:Name="BgVideoSidebarBlurText" Width="54" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                </ui:CardControl>
                                 <ui:CardControl Icon="{ui:SymbolIcon WeatherSunny24}" Header="视频亮度">
                                     <StackPanel Orientation="Horizontal">
                                         <Slider x:Name="BgVideoBrightSlider" Width="200" Minimum="10" Maximum="200" SmallChange="5" LargeChange="10"
