@@ -335,6 +335,79 @@
                                         <CheckBox x:Name="TWeb" Content="网页"/>
                                     </StackPanel>
                                 </ui:CardControl>
+
+                                <TextBlock Text="背景视频同步服务" Style="{StaticResource Section}"/>
+                                <ui:CardControl Icon="{ui:SymbolIcon VideoClip24}">
+                                    <ui:CardControl.Header>
+                                        <StackPanel>
+                                            <TextBlock Text="启用本机背景视频服务（供外部皮肤同步播放视频壁纸）"/>
+                                            <TextBlock x:Name="BgVideoStatus" Text="仅监听 127.0.0.1，跳过场景与网页壁纸" Style="{StaticResource Muted}" TextWrapping="Wrap" MaxWidth="460"/>
+                                        </StackPanel>
+                                    </ui:CardControl.Header>
+                                    <ui:ToggleSwitch x:Name="BgVideoEnabled"/>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Globe24}">
+                                    <ui:CardControl.Header>
+                                        <StackPanel>
+                                            <TextBlock Text="本机端口"/>
+                                            <TextBlock Text="默认 28765；修改后点「保存」立即重启服务生效" Style="{StaticResource Muted}"/>
+                                        </StackPanel>
+                                    </ui:CardControl.Header>
+                                    <ui:NumberBox x:Name="BgVideoPort" Minimum="1024" Maximum="65535" SmallChange="1" MinWidth="140" MaxDecimalPlaces="0"/>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Blur24}" Header="视频模糊度">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Slider x:Name="BgVideoBlurSlider" Width="200" Minimum="0" Maximum="40" SmallChange="0.5" LargeChange="2"
+                                                IsSnapToTickEnabled="True" TickFrequency="0.5" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                        <TextBlock x:Name="BgVideoBlurText" Width="54" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon WeatherSunny24}" Header="视频亮度">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Slider x:Name="BgVideoBrightSlider" Width="200" Minimum="10" Maximum="200" SmallChange="5" LargeChange="10"
+                                                IsSnapToTickEnabled="True" TickFrequency="5" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                        <TextBlock x:Name="BgVideoBrightText" Width="54" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Color24}" Header="主画布遮罩不透明度">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Slider x:Name="BgVideoCanvasSlider" Width="200" Minimum="0" Maximum="100" SmallChange="1" LargeChange="10"
+                                                IsSnapToTickEnabled="True" TickFrequency="1" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                        <TextBlock x:Name="BgVideoCanvasText" Width="54" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Color24}" Header="侧栏遮罩不透明度">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Slider x:Name="BgVideoSidebarSlider" Width="200" Minimum="0" Maximum="100" SmallChange="1" LargeChange="10"
+                                                IsSnapToTickEnabled="True" TickFrequency="1" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                        <TextBlock x:Name="BgVideoSidebarText" Width="54" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Color24}" Header="卡片 / 代码块遮罩不透明度">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Slider x:Name="BgVideoCardSlider" Width="200" Minimum="0" Maximum="100" SmallChange="1" LargeChange="10"
+                                                IsSnapToTickEnabled="True" TickFrequency="1" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                        <TextBlock x:Name="BgVideoCardText" Width="54" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Timer24}" Header="切壁纸淡入淡出时长（毫秒）">
+                                    <ui:NumberBox x:Name="BgVideoFadeMs" Minimum="0" Maximum="5000" SmallChange="50" MinWidth="140" MaxDecimalPlaces="0"/>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Filter24}" Header="桌面切到场景 / 网页壁纸时">
+                                    <ComboBox x:Name="BgVideoOnUnsupported" MinWidth="220">
+                                        <ComboBoxItem Content="保持上一张视频（推荐）"/>
+                                        <ComboBoxItem Content="隐藏视频背景"/>
+                                    </ComboBox>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Image24}" Header="视频解码失败时">
+                                    <ComboBox x:Name="BgVideoOnDecodeError" MinWidth="220">
+                                        <ComboBoxItem Content="保持上一张视频"/>
+                                        <ComboBoxItem Content="显示静态预览图"/>
+                                    </ComboBox>
+                                </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Pause24}" Header="窗口最小化或隐藏时自动暂停解码">
+                                    <ui:ToggleSwitch x:Name="BgVideoPauseHidden"/>
+                                </ui:CardControl>
                             </StackPanel>
                         </ScrollViewer>
 

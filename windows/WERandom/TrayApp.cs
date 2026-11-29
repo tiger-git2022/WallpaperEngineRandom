@@ -37,6 +37,8 @@ public class TrayApp : ApplicationContext
 
 	private readonly PortraitService _portrait;
 
+	private readonly BgVideoService _bgVideo;
+
 	private readonly ToolStripMenuItem _miPortrait;
 
 	private readonly ToolStripMenuItem _miFps30;
@@ -62,6 +64,8 @@ public class TrayApp : ApplicationContext
 	public string StatusText => _statusText;
 
 	public PortraitService Portrait => _portrait;
+
+	public BgVideoService BgVideo => _bgVideo;
 
 	public event Action Switched;
 
@@ -213,6 +217,12 @@ public class TrayApp : ApplicationContext
 			}
 		};
 		_portrait.Start();
+		_bgVideo = new BgVideoService(_engine);
+		Switched += delegate
+		{
+			_bgVideo.NotifySwitched();
+		};
+		_bgVideo.Start();
 		Thread thread = new Thread((ThreadStart)delegate
 		{
 			try
@@ -695,6 +705,7 @@ public class TrayApp : ApplicationContext
 
 	public void OnConfigSaved()
 	{
+		_bgVideo?.ApplyConfig();
 		UpdateMenu();
 	}
 
@@ -828,6 +839,7 @@ public class TrayApp : ApplicationContext
 	private void ExitApp()
 	{
 		_updateTimer?.Stop();
+		_bgVideo?.Stop();
 		_engine.Log.Log("程序退出");
 		_timer.Stop();
 		SystemEvents.SessionSwitch -= OnSessionSwitch;

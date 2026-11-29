@@ -64,6 +64,35 @@ public class Config
 	/// <summary>Acrylic background: opacity (%) of the grey layer over it (dark grey / light grey by theme).</summary>
 	public int TintPercent = 20;
 
+	/// <summary>Built-in loopback HTTP/SSE video wallpaper sync service for external web/Electron skins.</summary>
+	public bool BgVideoEnabled = true;
+
+	public int BgVideoPort = 28765;
+
+	/// <summary>"keep_last" | "hide" when desktop wallpaper is scene/web.</summary>
+	public string BgVideoOnUnsupported = "keep_last";
+
+	/// <summary>"keep_last" | "preview" when browser fails to decode a video.</summary>
+	public string BgVideoOnDecodeError = "keep_last";
+
+	public double BgVideoBlurPx = 3.0;
+
+	public double BgVideoBrightness = 0.9;
+
+	public double BgVideoCanvasAlpha = 0.72;
+
+	public double BgVideoSidebarAlpha = 0.80;
+
+	public double BgVideoCardAlpha = 0.88;
+
+	public int BgVideoFadeMs = 400;
+
+	public bool BgVideoPauseWhenHidden = true;
+
+	public List<string> BgVideoAdditionalDirs = new List<string>();
+
+	private static readonly object SaveLock = new object();
+
 	public static Config Load(string path)
 	{
 		Config config = new Config();
@@ -121,7 +150,34 @@ public class Config
 		config.Theme = jObj.Str("theme", config.Theme);
 		config.Backdrop = jObj.Str("backdrop", config.Backdrop);
 		config.TintPercent = Math.Min(100, Math.Max(0, jObj.Int("tintPercent", config.TintPercent)));
+		JObj bg = jObj.Obj("bgVideo");
+		if (bg != null)
+		{
+			config.BgVideoEnabled = bg.Bool("enabled", config.BgVideoEnabled);
+			config.BgVideoPort = BgVideoService.ClampPort(bg.Int("port", config.BgVideoPort));
+			string onUnsup = bg.Str("onUnsupported", config.BgVideoOnUnsupported).ToLowerInvariant();
+			config.BgVideoOnUnsupported = onUnsup == "hide" ? "hide" : "keep_last";
+			string onErr = bg.Str("onDecodeError", config.BgVideoOnDecodeError).ToLowerInvariant();
+			config.BgVideoOnDecodeError = onErr == "preview" ? "preview" : "keep_last";
+			config.BgVideoBlurPx = ClampDouble(bg.Num("blurPx", config.BgVideoBlurPx), 0.0, 40.0);
+			config.BgVideoBrightness = ClampDouble(bg.Num("brightness", config.BgVideoBrightness), 0.1, 2.0);
+			config.BgVideoCanvasAlpha = ClampDouble(bg.Num("canvasAlpha", config.BgVideoCanvasAlpha), 0.0, 1.0);
+			config.BgVideoSidebarAlpha = ClampDouble(bg.Num("sidebarAlpha", config.BgVideoSidebarAlpha), 0.0, 1.0);
+			config.BgVideoCardAlpha = ClampDouble(bg.Num("cardAlpha", config.BgVideoCardAlpha), 0.0, 1.0);
+			config.BgVideoFadeMs = Math.Min(5000, Math.Max(0, bg.Int("fadeMs", config.BgVideoFadeMs)));
+			config.BgVideoPauseWhenHidden = bg.Bool("pauseWhenHidden", config.BgVideoPauseWhenHidden);
+			config.BgVideoAdditionalDirs = bg.StrList("additionalWallpaperDirs");
+		}
 		return config;
+	}
+
+	private static double ClampDouble(double v, double min, double max)
+	{
+		if (double.IsNaN(v) || double.IsInfinity(v))
+		{
+			return min;
+		}
+		return Math.Min(max, Math.Max(min, v));
 	}
 
 	public void Save(string path)
@@ -158,7 +214,27 @@ public class Config
 		jObj["theme"] = Theme;
 		jObj["backdrop"] = Backdrop;
 		jObj["tintPercent"] = TintPercent;
-		File.WriteAllText(path, Json.Write(jObj), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+		JObj bg = new JObj();
+		bg["enabled"] = BgVideoEnabled;
+		bg["port"] = BgVideoService.ClampPort(BgVideoPort);
+		bg["onUnsupported"] = BgVideoOnUnsupported == "hide" ? "hide" : "keep_last";
+		bg["onDecodeError"] = BgVideoOnDecodeError == "preview" ? "preview" : "keep_last";
+		bg["blurPx"] = Math.Round(BgVideoBlurPx, 2);
+		bg["brightness"] = Math.Round(BgVideoBrightness, 3);
+		bg["canvasAlpha"] = Math.Round(BgVideoCanvasAlpha, 3);
+		bg["sidebarAlpha"] = Math.Round(BgVideoSidebarAlpha, 3);
+		bg["cardAlpha"] = Math.Round(BgVideoCardAlpha, 3);
+		bg["fadeMs"] = Math.Min(5000, Math.Max(0, BgVideoFadeMs));
+		bg["pauseWhenHidden"] = BgVideoPauseWhenHidden;
+		bg["additionalWallpaperDirs"] = (BgVideoAdditionalDirs ?? new List<string>()).Cast<object>().ToList();
+		jObj["bgVideo"] = bg;
+		lock (SaveLock)
+		{
+			string tmp = path + ".tmp";
+			File.WriteAllText(tmp, Json.Write(jObj), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+			File.Copy(tmp, path, overwrite: true);
+			try { File.Delete(tmp); } catch { }
+		}
 	}
 
 	public List<int> MonitorList(int count)

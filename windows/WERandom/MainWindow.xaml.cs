@@ -100,9 +100,13 @@ public partial class MainWindow : FluentWindow
 		});
 		Action onPortrait = () => Dispatcher.BeginInvoke((Action)UpdateDevices);
 		Action onUpdate = () => Dispatcher.BeginInvoke((Action)UpdateVersion);
+		Action onBgState = () => Dispatcher.BeginInvoke((Action)UpdateBgVideoStatus);
+		Action onBgSettings = () => Dispatcher.BeginInvoke((Action)SyncBgVideoControlsFromConfig);
 		_app.Switched += onSwitched;
 		_app.Portrait.StateChanged += onPortrait;
 		_app.UpdateStateChanged += onUpdate;
+		_app.BgVideo.StateChanged += onBgState;
+		_app.BgVideo.SettingsChanged += onBgSettings;
 		// 创意工坊时间线：离开窗口时记下“上次看到这里”
 		Deactivated += delegate { _workshop?.WindowLeft(); };
 		StateChanged += delegate
@@ -122,12 +126,15 @@ public partial class MainWindow : FluentWindow
 			_app.Switched -= onSwitched;
 			_app.Portrait.StateChanged -= onPortrait;
 			_app.UpdateStateChanged -= onUpdate;
+			_app.BgVideo.StateChanged -= onBgState;
+			_app.BgVideo.SettingsChanged -= onBgSettings;
 		};
 		Loaded += delegate
 		{
 			UpdateStatus();
 			UpdateDevices();
 			UpdateVersion();
+			UpdateBgVideoStatus();
 			if (string.IsNullOrEmpty(_engine.LastTitle))
 			{
 				ThreadPool.QueueUserWorkItem(delegate
@@ -279,6 +286,69 @@ public partial class MainWindow : FluentWindow
 	}
 
 	private readonly DispatcherTimer _tintSave = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+
+	private bool _bgSyncing;
+
+	private void UpdateBgVideoStatus()
+	{
+		if (BgVideoStatus != null && _app?.BgVideo != null)
+		{
+			BgVideoStatus.Text = _app.BgVideo.StatusSummary;
+		}
+	}
+
+	private void SyncBgVideoControlsFromConfig()
+	{
+		_bgSyncing = true;
+		try
+		{
+			Config cfg = _engine.Cfg;
+			BgVideoEnabled.IsChecked = cfg.BgVideoEnabled;
+			BgVideoPort.Value = BgVideoService.ClampPort(cfg.BgVideoPort);
+			BgVideoBlurSlider.Value = Math.Min(40, Math.Max(0, cfg.BgVideoBlurPx));
+			BgVideoBrightSlider.Value = Math.Min(200, Math.Max(10, Math.Round(cfg.BgVideoBrightness * 100.0)));
+			BgVideoCanvasSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoCanvasAlpha * 100.0)));
+			BgVideoSidebarSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoSidebarAlpha * 100.0)));
+			BgVideoCardSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoCardAlpha * 100.0)));
+			BgVideoFadeMs.Value = Math.Min(5000, Math.Max(0, cfg.BgVideoFadeMs));
+			BgVideoOnUnsupported.SelectedIndex = cfg.BgVideoOnUnsupported == "hide" ? 1 : 0;
+			BgVideoOnDecodeError.SelectedIndex = cfg.BgVideoOnDecodeError == "preview" ? 1 : 0;
+			BgVideoPauseHidden.IsChecked = cfg.BgVideoPauseWhenHidden;
+			UpdateBgVideoSliderLabels();
+		}
+		finally
+		{
+			_bgSyncing = false;
+		}
+		UpdateBgVideoStatus();
+	}
+
+	private void UpdateBgVideoSliderLabels()
+	{
+		BgVideoBlurText.Text = BgVideoBlurSlider.Value.ToString("0.#", CultureInfo.InvariantCulture) + " px";
+		BgVideoBrightText.Text = ((int)Math.Round(BgVideoBrightSlider.Value)) + "%";
+		BgVideoCanvasText.Text = ((int)Math.Round(BgVideoCanvasSlider.Value)) + "%";
+		BgVideoSidebarText.Text = ((int)Math.Round(BgVideoSidebarSlider.Value)) + "%";
+		BgVideoCardText.Text = ((int)Math.Round(BgVideoCardSlider.Value)) + "%";
+	}
+
+	private void BgVideoSlider_Changed(object sender, RoutedPropertyChangedEventArgs<double> e)
+	{
+		if (!_appearanceReady || _bgSyncing)
+		{
+			return;
+		}
+		Config cfg = _engine.Cfg;
+		cfg.BgVideoBlurPx = Math.Round(BgVideoBlurSlider.Value, 1);
+		cfg.BgVideoBrightness = Math.Round(BgVideoBrightSlider.Value / 100.0, 2);
+		cfg.BgVideoCanvasAlpha = Math.Round(BgVideoCanvasSlider.Value / 100.0, 2);
+		cfg.BgVideoSidebarAlpha = Math.Round(BgVideoSidebarSlider.Value / 100.0, 2);
+		cfg.BgVideoCardAlpha = Math.Round(BgVideoCardSlider.Value / 100.0, 2);
+		UpdateBgVideoSliderLabels();
+		_app?.BgVideo?.BroadcastSettings();
+		_tintSave.Stop();
+		_tintSave.Start();
+	}
 
 	// ---- overview ----
 
@@ -722,6 +792,7 @@ public partial class MainWindow : FluentWindow
 			_tiers.Add(new TierRow { Months = Engine.Fmt(t.MaxMonths), Weight = Engine.Fmt(t.Weight) });
 		}
 		Older.Value = Math.Min(1000, Math.Max(0, cfg.OlderWeight));
+		SyncBgVideoControlsFromConfig();
 	}
 
 	private void Save_Click(object sender, RoutedEventArgs e)
@@ -802,6 +873,17 @@ public partial class MainWindow : FluentWindow
 		}
 		cfg.Tiers = tiers.OrderBy(t => t.MaxMonths).ToList();
 		cfg.OlderWeight = Older.Value ?? 0;
+		cfg.BgVideoEnabled = BgVideoEnabled.IsChecked == true;
+		cfg.BgVideoPort = BgVideoService.ClampPort((int)(BgVideoPort.Value ?? cfg.BgVideoPort));
+		cfg.BgVideoBlurPx = Math.Round(BgVideoBlurSlider.Value, 1);
+		cfg.BgVideoBrightness = Math.Round(BgVideoBrightSlider.Value / 100.0, 2);
+		cfg.BgVideoCanvasAlpha = Math.Round(BgVideoCanvasSlider.Value / 100.0, 2);
+		cfg.BgVideoSidebarAlpha = Math.Round(BgVideoSidebarSlider.Value / 100.0, 2);
+		cfg.BgVideoCardAlpha = Math.Round(BgVideoCardSlider.Value / 100.0, 2);
+		cfg.BgVideoFadeMs = Math.Min(5000, Math.Max(0, (int)(BgVideoFadeMs.Value ?? cfg.BgVideoFadeMs)));
+		cfg.BgVideoOnUnsupported = BgVideoOnUnsupported.SelectedIndex == 1 ? "hide" : "keep_last";
+		cfg.BgVideoOnDecodeError = BgVideoOnDecodeError.SelectedIndex == 1 ? "preview" : "keep_last";
+		cfg.BgVideoPauseWhenHidden = BgVideoPauseHidden.IsChecked == true;
 		try
 		{
 			cfg.Save(_engine.ConfigPath);
