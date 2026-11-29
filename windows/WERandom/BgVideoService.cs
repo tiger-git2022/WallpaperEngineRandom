@@ -94,6 +94,7 @@ public sealed class BgVideoService : IDisposable
 	private string _lastError = "";
 	private string _listenError = "";
 	private string _streamWarning = "";
+	private string _streamEngine = "";
 	private double _actualStreamFps;
 	private string _watchedConfigDir = "";
 	private int _streamSessionId;
@@ -134,8 +135,9 @@ public sealed class BgVideoService : IDisposable
 				{
 					string warn = string.IsNullOrEmpty(_streamWarning) ? "" : " · " + _streamWarning;
 					string title = _desktop != null && !string.IsNullOrEmpty(_desktop.Title) ? " · " + _desktop.Title : "";
+					string eng = string.IsNullOrEmpty(_streamEngine) ? "" : (_streamEngine + " · ");
 					string fpsText = _actualStreamFps > 0.5
-						? ("实际 " + _actualStreamFps.ToString("0.0", CultureInfo.InvariantCulture) + " / 目标 " + _engine.Cfg.BgVideoStreamFps + " fps")
+						? (eng + "实际 " + _actualStreamFps.ToString("0.0", CultureInfo.InvariantCulture) + " / 目标 " + _engine.Cfg.BgVideoStreamFps + " fps")
 						: ("目标 " + _engine.Cfg.BgVideoStreamFps + " fps，等待前端连接");
 					return "运行中（桌面实时镜像 · " + fpsText + "）· " + addr + title + warn;
 				}
@@ -1970,8 +1972,14 @@ public sealed class BgVideoService : IDisposable
 		int blackStreak = 0;
 		int framesInSec = 0;
 		long fpsWindowStart = UtcNowMs();
+		long wgcStartedAt = 0;
+		bool wgcReceivedFrame = false;
+		bool wgcDisabledForHwnd = false;
+		byte[] lastSentJpeg = null;
+		long lastSendMs = 0;
 		var sw = new System.Diagnostics.Stopwatch();
-		using var captureSession = new DesktopWallpaperCapture.Session();
+		WgcD3D11Capture wgc = null;
+		using var gdiFallback = new DesktopWallpaperCapture.Session();
 		try
 		{
 			while (_running && IsDesktopStreamMode())
@@ -1986,14 +1994,18 @@ public sealed class BgVideoService : IDisposable
 				if (!DesktopWallpaperCapture.IsValidWindow(hwnd) && nowMs - lastFindTicks >= 1500)
 				{
 					lastFindTicks = nowMs;
+					wgc?.Dispose();
+					wgc = null;
+					wgcDisabledForHwnd = false;
+					wgcReceivedFrame = false;
 					hwnd = DesktopWallpaperCapture.FindRenderWindow();
 					if (hwnd == IntPtr.Zero)
 					{
-						SetStreamWarning("未找到 Wallpaper Engine 渲染窗口（请确认 WE 正在运行）");
+						SetStreamStatus("", "未找到 Wallpaper Engine 渲染窗口（请确认 WE 正在运行）");
 					}
 					else
 					{
-						SetStreamWarning("");
+						SetStreamStatus("", "");
 					}
 				}
 
@@ -2003,12 +2015,66 @@ public sealed class BgVideoService : IDisposable
 					continue;
 				}
 
-				byte[] jpeg = captureSession.CaptureJpeg(hwnd, maxW, quality, out bool looksBlack);
-				if (jpeg == null || jpeg.Length == 0)
+				// Prefer WGC + D3D11 GPU shader downscale; fall back cleanly to PrintWindow if WGC cannot attach or stalls
+				if (wgc == null && !wgcDisabledForHwnd)
 				{
-					hwnd = IntPtr.Zero;
-					Thread.Sleep(300);
-					continue;
+					if (WgcD3D11Capture.TryCreate(hwnd, out WgcD3D11Capture created, out string wgcErr))
+					{
+						wgc = created;
+						wgcStartedAt = nowMs;
+						wgcReceivedFrame = false;
+						SetStreamStatus("WGC+D3D11", "");
+						_engine.Log.Log("桌面镜像已启用 WGC+D3D11（窗口 0x" + wgc.CapturedHwnd.ToString("X") + "）");
+					}
+					else
+					{
+						wgcDisabledForHwnd = true;
+						SetStreamStatus("PrintWindow", "");
+						_engine.Log.Log("WGC 初始化失败，已回退 PrintWindow：" + wgcErr);
+					}
+				}
+
+				byte[] jpeg = null;
+				bool looksBlack = false;
+				if (wgc != null)
+				{
+					jpeg = wgc.TryCaptureNextJpeg(maxW, quality, out looksBlack);
+					if (jpeg != null)
+					{
+						wgcReceivedFrame = true;
+					}
+					else
+					{
+						if (!wgcReceivedFrame && UtcNowMs() - wgcStartedAt > 2500)
+						{
+							wgc.Dispose();
+							wgc = null;
+							wgcDisabledForHwnd = true;
+							SetStreamStatus("PrintWindow", "");
+							_engine.Log.Log("WGC 超过 2.5 秒未收到首帧，已自动回退 PrintWindow");
+							continue;
+						}
+						// If wall is temporarily static, re-send last frame once per second as keepalive, else short wait
+						if (lastSentJpeg != null && UtcNowMs() - lastSendMs >= 1000)
+						{
+							jpeg = lastSentJpeg;
+						}
+						else
+						{
+							Thread.Sleep(4);
+							continue;
+						}
+					}
+				}
+				else
+				{
+					jpeg = gdiFallback.CaptureJpeg(hwnd, maxW, quality, out looksBlack);
+					if (jpeg == null || jpeg.Length == 0)
+					{
+						hwnd = IntPtr.Zero;
+						Thread.Sleep(300);
+						continue;
+					}
 				}
 
 				if (looksBlack)
@@ -2032,9 +2098,11 @@ public sealed class BgVideoService : IDisposable
 				stream.Write(jpeg, 0, jpeg.Length);
 				stream.Write(new byte[] { 13, 10 }, 0, 2);
 				stream.Flush();
+				lastSentJpeg = jpeg;
+				lastSendMs = UtcNowMs();
 
 				framesInSec++;
-				long tNow = UtcNowMs();
+				long tNow = lastSendMs;
 				if (tNow - fpsWindowStart >= 2000)
 				{
 					double measured = framesInSec * 1000.0 / Math.Max(1, tNow - fpsWindowStart);
@@ -2057,10 +2125,30 @@ public sealed class BgVideoService : IDisposable
 		}
 		finally
 		{
+			wgc?.Dispose();
 			lock (_stateLock)
 			{
 				_actualStreamFps = 0;
+				_streamEngine = "";
 			}
+			RaiseStateChanged();
+		}
+	}
+
+	private void SetStreamStatus(string engineName, string warning)
+	{
+		bool changed = false;
+		lock (_stateLock)
+		{
+			if (_streamEngine != engineName || _streamWarning != warning)
+			{
+				_streamEngine = engineName;
+				_streamWarning = warning;
+				changed = true;
+			}
+		}
+		if (changed)
+		{
 			RaiseStateChanged();
 		}
 	}

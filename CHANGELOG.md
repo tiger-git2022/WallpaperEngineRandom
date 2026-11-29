@@ -2,6 +2,11 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.14.0] - 2026-11-30
+
+### 改进
+- 桌面实时镜像模式升级为 **Windows Graphics Capture（`CreateForWindow`）+ Direct3D 11 GPU 着色器降采样**管线：在显卡端直接将 4K 壁纸帧缩放到目标宽度后再读回编码，跳过 4K GDI 读回瓶颈，帧率可从不足 15 fps 显著提升至 30–60 fps；自动关闭鼠标光标与黄色捕获边框，遇到异常时无缝回退 `PrintWindow`，状态栏实时显示当前引擎（`WGC+D3D11` / `PrintWindow`）与实测帧率。
+
 ## [1.13.3] - 2026-11-30
 
 ### 新增
