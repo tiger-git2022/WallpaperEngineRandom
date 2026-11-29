@@ -437,6 +437,19 @@
                                         <TextBlock x:Name="BgVideoSidebarText" Width="54" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
                                     </StackPanel>
                                 </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Color24}">
+                                    <ui:CardControl.Header>
+                                        <StackPanel>
+                                            <TextBlock Text="右侧代码栏遮罩不透明度"/>
+                                            <TextBlock Text="100% = 纯黑不透出壁纸；调低可让右侧代码/辅助栏透出背景" Style="{StaticResource Muted}"/>
+                                        </StackPanel>
+                                    </ui:CardControl.Header>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Slider x:Name="BgVideoAuxSlider" Width="200" Minimum="0" Maximum="100" SmallChange="1" LargeChange="10"
+                                                IsSnapToTickEnabled="True" TickFrequency="1" VerticalAlignment="Center" ValueChanged="BgVideoSlider_Changed"/>
+                                        <TextBlock x:Name="BgVideoAuxText" Width="54" TextAlignment="Right" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                    </StackPanel>
+                                </ui:CardControl>
                                 <ui:CardControl Icon="{ui:SymbolIcon Color24}" Header="卡片 / 代码块遮罩不透明度">
                                     <StackPanel Orientation="Horizontal">
                                         <Slider x:Name="BgVideoCardSlider" Width="200" Minimum="0" Maximum="100" SmallChange="1" LargeChange="10"

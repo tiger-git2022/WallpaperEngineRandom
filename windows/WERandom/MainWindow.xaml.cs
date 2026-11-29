@@ -315,6 +315,7 @@ public partial class MainWindow : FluentWindow
 			BgVideoBrightSlider.Value = Math.Min(200, Math.Max(10, Math.Round(cfg.BgVideoBrightness * 100.0)));
 			BgVideoCanvasSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoCanvasAlpha * 100.0)));
 			BgVideoSidebarSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoSidebarAlpha * 100.0)));
+			BgVideoAuxSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoAuxAlpha * 100.0)));
 			BgVideoCardSlider.Value = Math.Min(100, Math.Max(0, Math.Round(cfg.BgVideoCardAlpha * 100.0)));
 			BgVideoFadeMs.Value = Math.Min(5000, Math.Max(0, cfg.BgVideoFadeMs));
 			BgVideoOnUnsupported.SelectedIndex = cfg.BgVideoOnUnsupported == "random_video" ? 1 : (cfg.BgVideoOnUnsupported == "hide" ? 2 : 0);
@@ -339,6 +340,7 @@ public partial class MainWindow : FluentWindow
 		BgVideoBrightText.Text = ((int)Math.Round(BgVideoBrightSlider.Value)) + "%";
 		BgVideoCanvasText.Text = ((int)Math.Round(BgVideoCanvasSlider.Value)) + "%";
 		BgVideoSidebarText.Text = ((int)Math.Round(BgVideoSidebarSlider.Value)) + "%";
+		BgVideoAuxText.Text = ((int)Math.Round(BgVideoAuxSlider.Value)) + "%";
 		BgVideoCardText.Text = ((int)Math.Round(BgVideoCardSlider.Value)) + "%";
 	}
 
@@ -365,6 +367,7 @@ public partial class MainWindow : FluentWindow
 		cfg.BgVideoBrightness = Math.Round(BgVideoBrightSlider.Value / 100.0, 2);
 		cfg.BgVideoCanvasAlpha = Math.Round(BgVideoCanvasSlider.Value / 100.0, 2);
 		cfg.BgVideoSidebarAlpha = Math.Round(BgVideoSidebarSlider.Value / 100.0, 2);
+		cfg.BgVideoAuxAlpha = Math.Round(BgVideoAuxSlider.Value / 100.0, 2);
 		cfg.BgVideoCardAlpha = Math.Round(BgVideoCardSlider.Value / 100.0, 2);
 		UpdateBgVideoSliderLabels();
 		_app?.BgVideo?.BroadcastSettings();
@@ -914,6 +917,7 @@ public partial class MainWindow : FluentWindow
 		cfg.BgVideoBrightness = Math.Round(BgVideoBrightSlider.Value / 100.0, 2);
 		cfg.BgVideoCanvasAlpha = Math.Round(BgVideoCanvasSlider.Value / 100.0, 2);
 		cfg.BgVideoSidebarAlpha = Math.Round(BgVideoSidebarSlider.Value / 100.0, 2);
+		cfg.BgVideoAuxAlpha = Math.Round(BgVideoAuxSlider.Value / 100.0, 2);
 		cfg.BgVideoCardAlpha = Math.Round(BgVideoCardSlider.Value / 100.0, 2);
 		cfg.BgVideoFadeMs = Math.Min(5000, Math.Max(0, (int)(BgVideoFadeMs.Value ?? cfg.BgVideoFadeMs)));
 		cfg.BgVideoOnUnsupported = BgVideoOnUnsupported.SelectedIndex == 1 ? "random_video" : (BgVideoOnUnsupported.SelectedIndex == 2 ? "hide" : "keep_last");

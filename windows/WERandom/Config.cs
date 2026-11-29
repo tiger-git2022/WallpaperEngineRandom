@@ -94,6 +94,8 @@ public class Config
 
 	public double BgVideoSidebarAlpha = 0.80;
 
+	public double BgVideoAuxAlpha = 0.85;
+
 	public double BgVideoCardAlpha = 0.88;
 
 	public int BgVideoFadeMs = 400;
@@ -180,6 +182,7 @@ public class Config
 			config.BgVideoBrightness = ClampDouble(bg.Num("brightness", config.BgVideoBrightness), 0.1, 2.0);
 			config.BgVideoCanvasAlpha = ClampDouble(bg.Num("canvasAlpha", config.BgVideoCanvasAlpha), 0.0, 1.0);
 			config.BgVideoSidebarAlpha = ClampDouble(bg.Num("sidebarAlpha", config.BgVideoSidebarAlpha), 0.0, 1.0);
+			config.BgVideoAuxAlpha = ClampDouble(bg.Num("auxAlpha", config.BgVideoAuxAlpha), 0.0, 1.0);
 			config.BgVideoCardAlpha = ClampDouble(bg.Num("cardAlpha", config.BgVideoCardAlpha), 0.0, 1.0);
 			config.BgVideoFadeMs = Math.Min(5000, Math.Max(0, bg.Int("fadeMs", config.BgVideoFadeMs)));
 			config.BgVideoPauseWhenHidden = bg.Bool("pauseWhenHidden", config.BgVideoPauseWhenHidden);
@@ -245,6 +248,7 @@ public class Config
 		bg["brightness"] = Math.Round(BgVideoBrightness, 3);
 		bg["canvasAlpha"] = Math.Round(BgVideoCanvasAlpha, 3);
 		bg["sidebarAlpha"] = Math.Round(BgVideoSidebarAlpha, 3);
+		bg["auxAlpha"] = Math.Round(BgVideoAuxAlpha, 3);
 		bg["cardAlpha"] = Math.Round(BgVideoCardAlpha, 3);
 		bg["fadeMs"] = Math.Min(5000, Math.Max(0, BgVideoFadeMs));
 		bg["pauseWhenHidden"] = BgVideoPauseWhenHidden;

@@ -1371,6 +1371,7 @@ public sealed class BgVideoService : IDisposable
 		o["brightness"] = Math.Round(cfg.BgVideoBrightness, 3);
 		o["canvasAlpha"] = Math.Round(cfg.BgVideoCanvasAlpha, 3);
 		o["sidebarAlpha"] = Math.Round(cfg.BgVideoSidebarAlpha, 3);
+		o["auxAlpha"] = Math.Round(cfg.BgVideoAuxAlpha, 3);
 		o["cardAlpha"] = Math.Round(cfg.BgVideoCardAlpha, 3);
 		o["fadeMs"] = cfg.BgVideoFadeMs;
 		o["pauseWhenHidden"] = cfg.BgVideoPauseWhenHidden;
@@ -1745,6 +1746,15 @@ public sealed class BgVideoService : IDisposable
 					throw new Exception("设置项格式或范围无效：sidebarAlpha");
 				}
 				cfg.BgVideoSidebarAlpha = v;
+			}
+			if (patch.Has("auxAlpha"))
+			{
+				double v = patch.Num("auxAlpha", -1);
+				if (double.IsNaN(v) || v < 0 || v > 1)
+				{
+					throw new Exception("设置项格式或范围无效：auxAlpha");
+				}
+				cfg.BgVideoAuxAlpha = v;
 			}
 			if (patch.Has("cardAlpha"))
 			{
