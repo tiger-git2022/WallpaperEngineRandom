@@ -48,6 +48,39 @@ public sealed class BgVideoService : IDisposable
 		public string Reason;
 	}
 
+	private sealed class ActivePlaylistInfo
+	{
+		public bool Active;
+		public string Name = "";
+		public List<string> Items = new List<string>();
+
+		public HashSet<string> GetFolderIdSet()
+		{
+			var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			foreach (string raw in Items)
+			{
+				if (string.IsNullOrWhiteSpace(raw))
+				{
+					continue;
+				}
+				try
+				{
+					string full = Path.GetFullPath(raw.Trim().Replace('/', Path.DirectorySeparatorChar));
+					string dir = Path.GetDirectoryName(full);
+					string id = Path.GetFileName(dir);
+					if (!string.IsNullOrEmpty(id))
+					{
+						set.Add(id);
+					}
+				}
+				catch
+				{
+				}
+			}
+			return set;
+		}
+	}
+
 	private sealed class SseClient
 	{
 		public TcpClient Tcp;
@@ -96,6 +129,7 @@ public sealed class BgVideoService : IDisposable
 	private int _revision;
 	private ActiveInfo _active;
 	private DesktopInfo _desktop;
+	private string _activePlaylistName = "";
 	private string _lastUnsupportedDesktopKey = "";
 	private string _lastCurrentJson = "";
 	private string _lastError = "";
@@ -150,12 +184,21 @@ public sealed class BgVideoService : IDisposable
 				}
 				if (_active != null)
 				{
-					string extra = _desktop != null && _desktop.Skipped ? "（桌面当前为 " + _desktop.Type + "，已跳过）" : "";
+					string extra = "";
+					if (_desktop != null && _desktop.Skipped)
+					{
+						extra = !string.IsNullOrEmpty(_activePlaylistName)
+							? ("（桌面当前为 " + _desktop.Type + "，已限定在播放列表「" + _activePlaylistName + "」内）")
+							: ("（桌面当前为 " + _desktop.Type + "，已跳过）");
+					}
 					return "运行中 · " + addr + " · 当前视频：" + _active.Title + extra;
 				}
 				if (_desktop != null && _desktop.Skipped)
 				{
-					return "运行中 · " + addr + " · 桌面当前为 " + _desktop.Type + "（暂无可播视频）";
+					string detail = !string.IsNullOrEmpty(_activePlaylistName)
+						? ("（播放列表「" + _activePlaylistName + "」中暂无可播视频）")
+						: "（暂无可播视频）";
+					return "运行中 · " + addr + " · 桌面当前为 " + _desktop.Type + detail;
 				}
 				return "运行中 · " + addr;
 			}
@@ -278,7 +321,7 @@ public sealed class BgVideoService : IDisposable
 		return string.Equals(_engine.Cfg.BgVideoSyncMode, "desktop_stream", StringComparison.OrdinalIgnoreCase);
 	}
 
-	/// <summary>Picks a random valid video wallpaper from the local library and broadcasts it over SSE.</summary>
+	/// <summary>Picks a random valid video wallpaper (strictly inside WE's active playlist when one is active) and broadcasts it over SSE.</summary>
 	public bool SwitchToRandomVideo(string excludeId = null, bool markDecodeError = false)
 	{
 		if (!_running)
@@ -290,7 +333,9 @@ public sealed class BgVideoService : IDisposable
 			JObj cache = ReadOptionalJsonObj(_engine.CachePath, 2) ?? new JObj();
 			List<string> projectDirs;
 			List<string> roots = AllowedRoots(out projectDirs);
+			ActivePlaylistInfo playlist = ReadCurrentPlaylist();
 			var avoid = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			var hardAvoid = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 			long now = UtcNowMs();
 			lock (_stateLock)
 			{
@@ -302,6 +347,7 @@ public sealed class BgVideoService : IDisposable
 				foreach (string fid in _failedDecodeIds.Keys)
 				{
 					avoid.Add(fid);
+					hardAvoid.Add(fid);
 				}
 				if (_active != null && !string.IsNullOrEmpty(_active.Id))
 				{
@@ -311,18 +357,27 @@ public sealed class BgVideoService : IDisposable
 			if (!string.IsNullOrWhiteSpace(excludeId))
 			{
 				avoid.Add(excludeId.Trim());
+				if (markDecodeError)
+				{
+					hardAvoid.Add(excludeId.Trim());
+				}
 			}
-			if (!TryPickRandomVideo(cache, projectDirs, roots, avoid, out string rid, out string rtitle, out string rvideo, out string rpreview))
+			string rid, rtitle, rvideo, rpreview;
+			bool picked = playlist.Active
+				? TryPickRandomVideoFromPlaylist(playlist, cache, roots, avoid, hardAvoid, out rid, out rtitle, out rvideo, out rpreview)
+				: TryPickRandomVideo(cache, projectDirs, roots, avoid, out rid, out rtitle, out rvideo, out rpreview);
+			if (!picked)
 			{
 				return false;
 			}
 			string broadcastPayload = null;
 			lock (_stateLock)
 			{
+				_activePlaylistName = playlist.Active ? (playlist.Name.Length > 0 ? playlist.Name : "当前播放列表") : "";
 				ActivateLocked(rid, rtitle, rvideo, rpreview);
 				if (_desktop != null && _desktop.Skipped)
 				{
-					_lastUnsupportedDesktopKey = (_desktop.Id ?? "") + "|" + (_desktop.Type ?? "");
+					_lastUnsupportedDesktopKey = (_desktop.Id ?? "") + "|" + (_desktop.Type ?? "") + "|" + (playlist.Active ? ("pl:" + playlist.Name + ":" + playlist.Items.Count) : "");
 				}
 				string nextJson = Json.Write(BuildCurrentJObjLocked(), pretty: false);
 				if (nextJson != _lastCurrentJson)
@@ -633,19 +688,8 @@ public sealed class BgVideoService : IDisposable
 			List<string> projectDirs;
 			List<string> roots = AllowedRoots(out projectDirs);
 
-			string preferredMonitor = "";
-			try
-			{
-				List<CurrentWallpaper.Item> curItems = _engine.CurrentWallpapers();
-				if (curItems != null && curItems.Count > 0)
-				{
-					preferredMonitor = curItems[0].MonitorKey ?? "";
-				}
-			}
-			catch
-			{
-			}
-			string selectedFile = SelectDesktopFile(weCfg, preferredMonitor);
+			string preferredMonitor = ResolvePreferredMonitorKey();
+			SelectDesktopSelection(weCfg, preferredMonitor, out string selectedFile, out ActivePlaylistInfo playlist);
 			if (string.IsNullOrEmpty(selectedFile))
 			{
 				throw new Exception("config.json 中没有 selectedwallpapers[].file");
@@ -717,14 +761,17 @@ public sealed class BgVideoService : IDisposable
 			}
 
 			string broadcastPayload = null;
-			string currentDesktopKey = (desktop.Id ?? "") + "|" + (desktop.Type ?? "");
+			HashSet<string> playlistIds = playlist.Active ? playlist.GetFolderIdSet() : null;
+			string currentDesktopKey = (desktop.Id ?? "") + "|" + (desktop.Type ?? "") + "|" + (playlist.Active ? ("pl:" + playlist.Name + ":" + playlist.Items.Count) : "");
 			string onUnsupported = _engine.Cfg.BgVideoOnUnsupported ?? "keep_last";
 			bool needRandom = false;
 			HashSet<string> avoidForRandom = null;
+			HashSet<string> hardAvoidForRandom = null;
 			bool desktopStreamMode = IsDesktopStreamMode();
 			lock (_stateLock)
 			{
 				_desktop = desktop;
+				_activePlaylistName = playlist.Active ? (playlist.Name.Length > 0 ? playlist.Name : "当前播放列表") : "";
 				_lastError = "";
 
 				if (desktopStreamMode)
@@ -745,14 +792,17 @@ public sealed class BgVideoService : IDisposable
 				}
 				else if (string.Equals(onUnsupported, "random_video", StringComparison.OrdinalIgnoreCase))
 				{
-					if (_active == null || !string.Equals(_lastUnsupportedDesktopKey, currentDesktopKey, StringComparison.Ordinal))
+					bool activeOutsidePlaylist = playlist.Active && _active != null && (string.IsNullOrEmpty(_active.Id) || !playlistIds.Contains(_active.Id));
+					if (_active == null || activeOutsidePlaylist || !string.Equals(_lastUnsupportedDesktopKey, currentDesktopKey, StringComparison.Ordinal))
 					{
 						needRandom = true;
 						avoidForRandom = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+						hardAvoidForRandom = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 						PruneFailedDecodeLocked(UtcNowMs());
 						foreach (string fid in _failedDecodeIds.Keys)
 						{
 							avoidForRandom.Add(fid);
+							hardAvoidForRandom.Add(fid);
 						}
 						if (_active != null && !string.IsNullOrEmpty(_active.Id))
 						{
@@ -760,22 +810,32 @@ public sealed class BgVideoService : IDisposable
 						}
 					}
 				}
-				else if (_active == null)
+				else
 				{
-					if (TryFindHistoryFallback(history, cache, projectDirs, roots, out string fid, out string ftitle, out string fvideo, out string fpreview))
-					{
-						ActivateLocked(fid, ftitle, fvideo, fpreview);
-					}
-					else
+					if (playlist.Active && _active != null && (string.IsNullOrEmpty(_active.Id) || !playlistIds.Contains(_active.Id)))
 					{
 						DeactivateLocked();
+					}
+					if (_active == null)
+					{
+						if (TryFindHistoryFallback(history, cache, projectDirs, roots, playlistIds, out string fid, out string ftitle, out string fvideo, out string fpreview))
+						{
+							ActivateLocked(fid, ftitle, fvideo, fpreview);
+						}
+						else
+						{
+							DeactivateLocked();
+						}
 					}
 				}
 			}
 
 			if (needRandom)
 			{
-				bool picked = TryPickRandomVideo(cache, projectDirs, roots, avoidForRandom, out string rid, out string rtitle, out string rvideo, out string rpreview);
+				string rid, rtitle, rvideo, rpreview;
+				bool picked = playlist.Active
+					? TryPickRandomVideoFromPlaylist(playlist, cache, roots, avoidForRandom, hardAvoidForRandom, out rid, out rtitle, out rvideo, out rpreview)
+					: TryPickRandomVideo(cache, projectDirs, roots, avoidForRandom, out rid, out rtitle, out rvideo, out rpreview);
 				lock (_stateLock)
 				{
 					_lastUnsupportedDesktopKey = currentDesktopKey;
@@ -783,7 +843,15 @@ public sealed class BgVideoService : IDisposable
 					{
 						ActivateLocked(rid, rtitle, rvideo, rpreview);
 					}
-					else if (_active == null && TryFindHistoryFallback(history, cache, projectDirs, roots, out string fid, out string ftitle, out string fvideo, out string fpreview))
+					else if (playlist.Active)
+					{
+						// Never leak a video from outside the active playlist
+						if (_active != null && (string.IsNullOrEmpty(_active.Id) || !playlistIds.Contains(_active.Id)))
+						{
+							DeactivateLocked();
+						}
+					}
+					else if (_active == null && TryFindHistoryFallback(history, cache, projectDirs, roots, null, out string fid, out string ftitle, out string fvideo, out string fpreview))
 					{
 						ActivateLocked(fid, ftitle, fvideo, fpreview);
 					}
@@ -815,8 +883,49 @@ public sealed class BgVideoService : IDisposable
 		}
 	}
 
-	private static string SelectDesktopFile(JObj root, string preferredMonitorKey)
+	private string ResolvePreferredMonitorKey()
 	{
+		try
+		{
+			List<CurrentWallpaper.Item> curItems = _engine.CurrentWallpapers();
+			if (curItems != null && curItems.Count > 0)
+			{
+				CurrentWallpaper.Item hw = curItems.FirstOrDefault(i => !string.IsNullOrEmpty(i.MonitorKey) && i.MonitorKey.StartsWith("//?/", StringComparison.Ordinal));
+				return (hw ?? curItems[0]).MonitorKey ?? "";
+			}
+		}
+		catch
+		{
+		}
+		return "";
+	}
+
+	private ActivePlaylistInfo ReadCurrentPlaylist()
+	{
+		try
+		{
+			string weCfgPath = ResolveWeConfigPath();
+			if (!string.IsNullOrEmpty(weCfgPath) && File.Exists(weCfgPath))
+			{
+				JObj weCfg = ReadJsonObjRetry(weCfgPath, 3);
+				SelectDesktopSelection(weCfg, ResolvePreferredMonitorKey(), out _, out ActivePlaylistInfo pl);
+				return pl;
+			}
+		}
+		catch
+		{
+		}
+		return new ActivePlaylistInfo();
+	}
+
+	private static void SelectDesktopSelection(JObj root, string preferredMonitorKey, out string selectedFile, out ActivePlaylistInfo playlist)
+	{
+		selectedFile = "";
+		playlist = new ActivePlaylistInfo();
+		if (root == null)
+		{
+			return;
+		}
 		var users = new List<string>();
 		if (root.Has(Environment.UserName))
 		{
@@ -825,29 +934,104 @@ public sealed class BgVideoService : IDisposable
 		users.AddRange(root.Keys.Where(k => k != Environment.UserName));
 		foreach (string u in users)
 		{
-			JObj sel = root.Obj(u)?.Obj("general")?.Obj("wallpaperconfig")?.Obj("selectedwallpapers");
+			JObj userObj = root.Obj(u);
+			JObj general = userObj?.Obj("general");
+			JObj sel = general?.Obj("wallpaperconfig")?.Obj("selectedwallpapers");
 			if (sel == null || sel.Count == 0)
 			{
 				continue;
 			}
+
+			JObj chosen = null;
 			if (!string.IsNullOrEmpty(preferredMonitorKey) && sel.Has(preferredMonitorKey))
 			{
-				string pf = sel.Obj(preferredMonitorKey)?.Str("file") ?? "";
-				if (!string.IsNullOrWhiteSpace(pf))
+				JObj candidate = sel.Obj(preferredMonitorKey);
+				if (!string.IsNullOrWhiteSpace(candidate?.Str("file")))
 				{
-					return pf.Trim();
+					chosen = candidate;
 				}
 			}
-			foreach (string key in sel.Keys)
+			if (chosen == null)
 			{
-				string f = sel.Obj(key)?.Str("file") ?? "";
-				if (!string.IsNullOrWhiteSpace(f))
+				foreach (string key in sel.Keys)
 				{
-					return f.Trim();
+					if (!key.StartsWith("//?/", StringComparison.Ordinal))
+					{
+						continue;
+					}
+					JObj candidate = sel.Obj(key);
+					if (!string.IsNullOrWhiteSpace(candidate?.Str("file")))
+					{
+						chosen = candidate;
+						break;
+					}
 				}
+			}
+			if (chosen == null)
+			{
+				foreach (string key in sel.Keys)
+				{
+					JObj candidate = sel.Obj(key);
+					if (!string.IsNullOrWhiteSpace(candidate?.Str("file")))
+					{
+						chosen = candidate;
+						break;
+					}
+				}
+			}
+			if (chosen == null)
+			{
+				continue;
+			}
+
+			selectedFile = (chosen.Str("file") ?? "").Trim();
+			object rawPl = chosen["playlist"];
+			if (rawPl is JObj plObj)
+			{
+				playlist.Active = true;
+				playlist.Name = (plObj.Str("name") ?? "").Trim();
+				foreach (string it in plObj.StrList("items"))
+				{
+					if (!string.IsNullOrWhiteSpace(it))
+					{
+						playlist.Items.Add(it.Trim());
+					}
+				}
+				if (playlist.Items.Count == 0 && playlist.Name.Length > 0)
+				{
+					FillPlaylistItemsByName(general, playlist.Name, playlist.Items);
+				}
+			}
+			else if (rawPl is string plName && !string.IsNullOrWhiteSpace(plName))
+			{
+				playlist.Active = true;
+				playlist.Name = plName.Trim();
+				FillPlaylistItemsByName(general, playlist.Name, playlist.Items);
+			}
+			return;
+		}
+	}
+
+	private static void FillPlaylistItemsByName(JObj general, string name, List<string> target)
+	{
+		if (general == null || string.IsNullOrWhiteSpace(name))
+		{
+			return;
+		}
+		foreach (object o in general.List("playlists"))
+		{
+			if (o is JObj p && string.Equals((p.Str("name") ?? "").Trim(), name, StringComparison.OrdinalIgnoreCase))
+			{
+				foreach (string it in p.StrList("items"))
+				{
+					if (!string.IsNullOrWhiteSpace(it))
+					{
+						target.Add(it.Trim());
+					}
+				}
+				return;
 			}
 		}
-		return "";
 	}
 
 	private bool TryFindHistoryFallback(
@@ -855,6 +1039,7 @@ public sealed class BgVideoService : IDisposable
 		JObj cache,
 		List<string> projectDirs,
 		List<string> roots,
+		HashSet<string> allowedIds,
 		out string outId,
 		out string outTitle,
 		out string outVideo,
@@ -866,6 +1051,10 @@ public sealed class BgVideoService : IDisposable
 		{
 			string id = history[i];
 			if (string.IsNullOrWhiteSpace(id) || id.Contains("/") || id.Contains("\\") || id == "." || id == "..")
+			{
+				continue;
+			}
+			if (allowedIds != null && !allowedIds.Contains(id))
 			{
 				continue;
 			}
@@ -953,6 +1142,177 @@ public sealed class BgVideoService : IDisposable
 		{
 			_failedDecodeIds.Remove(k);
 		}
+	}
+
+	/// <summary>
+	/// Strictly picks a random video wallpaper from Wallpaper Engine's active playlist items ONLY.
+	/// Never falls back to wallpapers outside the playlist.
+	/// </summary>
+	private bool TryPickRandomVideoFromPlaylist(
+		ActivePlaylistInfo playlist,
+		JObj cache,
+		List<string> roots,
+		HashSet<string> avoidIds,
+		HashSet<string> hardAvoidIds,
+		out string outId,
+		out string outTitle,
+		out string outVideo,
+		out string outPreview)
+	{
+		outId = outTitle = outVideo = outPreview = "";
+		if (playlist == null || !playlist.Active || playlist.Items == null || playlist.Items.Count == 0)
+		{
+			return false;
+		}
+		var excluded = new HashSet<string>(_engine.Cfg.ExcludeIds ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+		var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+		var candidates = new List<KeyValuePair<string, string>>();
+		foreach (string raw in playlist.Items)
+		{
+			if (string.IsNullOrWhiteSpace(raw))
+			{
+				continue;
+			}
+			string full;
+			try
+			{
+				full = Path.GetFullPath(raw.Trim().Replace('/', Path.DirectorySeparatorChar));
+			}
+			catch
+			{
+				continue;
+			}
+			string dir = Path.GetDirectoryName(full) ?? "";
+			string id = Path.GetFileName(dir);
+			if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(id) || excluded.Contains(id))
+			{
+				continue;
+			}
+			if (!seenDirs.Add(dir))
+			{
+				continue;
+			}
+			bool extIsVideo = VideoExts.Contains(Path.GetExtension(full));
+			bool cacheIsVideo = !extIsVideo && cache?.Obj(id) != null && string.Equals(NormalizeType(cache.Obj(id).Str("y")), "video", StringComparison.Ordinal);
+			if (!extIsVideo && !cacheIsVideo)
+			{
+				continue;
+			}
+			candidates.Add(new KeyValuePair<string, string>(id, full));
+		}
+		if (candidates.Count == 0)
+		{
+			return false;
+		}
+
+		// Pass 0: exclude currently playing + decode-failed; Pass 1: exclude only decode-failed (stay strictly inside playlist)
+		for (int pass = 0; pass < 2; pass++)
+		{
+			HashSet<string> skip = pass == 0 ? avoidIds : hardAvoidIds;
+			List<KeyValuePair<string, string>> pool = skip != null && skip.Count > 0
+				? candidates.Where(kv => !skip.Contains(kv.Key)).ToList()
+				: candidates.ToList();
+			if (pool.Count == 0)
+			{
+				continue;
+			}
+			int tries = Math.Min(pool.Count, 60);
+			for (int t = 0; t < tries; t++)
+			{
+				int idx;
+				lock (_rng)
+				{
+					idx = t + _rng.Next(pool.Count - t);
+				}
+				KeyValuePair<string, string> pick = pool[idx];
+				pool[idx] = pool[t];
+				pool[t] = pick;
+				if (TryResolveVideoFromPath(pick.Value, cache, roots, out outId, out outTitle, out outVideo, out outPreview))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private static bool TryResolveVideoFromPath(
+		string itemPath,
+		JObj cache,
+		List<string> roots,
+		out string outId,
+		out string outTitle,
+		out string outVideo,
+		out string outPreview)
+	{
+		outId = outTitle = outVideo = outPreview = "";
+		if (string.IsNullOrWhiteSpace(itemPath))
+		{
+			return false;
+		}
+		string full;
+		try
+		{
+			full = Path.GetFullPath(itemPath);
+		}
+		catch
+		{
+			return false;
+		}
+		string dir = Path.GetDirectoryName(full) ?? "";
+		string id = Path.GetFileName(dir);
+		if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(id) || !Directory.Exists(dir))
+		{
+			return false;
+		}
+		JObj project = ReadOptionalJsonObj(Path.Combine(dir, "project.json"), 1) ?? new JObj();
+		JObj cached = cache?.Obj(id);
+		string declaredType = NormalizeType(project.Str("type"));
+		if (declaredType.Length == 0 && cached != null)
+		{
+			declaredType = NormalizeType(cached.Str("y"));
+		}
+		if (declaredType.Length > 0 && declaredType != "video")
+		{
+			return false;
+		}
+		var candidates = new List<string>();
+		if (VideoExts.Contains(Path.GetExtension(full)))
+		{
+			candidates.Add(full);
+		}
+		string pf = project.Str("file");
+		if (pf.Length > 0)
+		{
+			try
+			{
+				string pfull = Path.GetFullPath(Path.Combine(dir, pf));
+				if (VideoExts.Contains(Path.GetExtension(pfull)) && !candidates.Contains(pfull, StringComparer.OrdinalIgnoreCase))
+				{
+					candidates.Add(pfull);
+				}
+			}
+			catch
+			{
+			}
+		}
+		foreach (string cand in candidates)
+		{
+			if (ValidateMediaFile(cand, roots, out string safeVideo, out _))
+			{
+				string title = project.Str("title");
+				if (title.Length == 0 && cached != null)
+				{
+					title = cached.Str("t");
+				}
+				outId = id;
+				outTitle = title.Length > 0 ? title : id;
+				outVideo = safeVideo;
+				outPreview = ResolvePreview(dir, project, roots);
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private bool TryPickRandomVideo(
