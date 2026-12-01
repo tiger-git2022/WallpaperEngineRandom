@@ -157,8 +157,8 @@ internal static class DesktopWallpaperCapture
 		}
 	}
 
-	/// <summary>Locates the primary visible Wallpaper Engine render window (excluding foreground apps).</summary>
-	public static IntPtr FindRenderWindow()
+	/// <summary>Locates the Wallpaper Engine render window matching the target monitor bounds (or primary monitor by default).</summary>
+	public static IntPtr FindRenderWindow(Rectangle? targetBounds = null)
 	{
 		var wePids = new HashSet<uint>();
 		try
@@ -182,10 +182,39 @@ internal static class DesktopWallpaperCapture
 			return IntPtr.Zero;
 		}
 
+		bool hasTarget = targetBounds.HasValue && targetBounds.Value.Width > 0 && targetBounds.Value.Height > 0;
+		Rectangle target = hasTarget ? targetBounds.Value : Rectangle.Empty;
+
 		IntPtr bestDesktopChild = IntPtr.Zero;
-		long bestDesktopArea = 0;
+		double bestDesktopScore = -1;
 		IntPtr bestAny = IntPtr.Zero;
-		long bestAnyArea = 0;
+		double bestAnyScore = -1;
+
+		double ScoreWindow(RECT r)
+		{
+			int w = r.Right - r.Left;
+			int ht = r.Bottom - r.Top;
+			long area = (long)w * ht;
+			if (hasTarget)
+			{
+				var wr = new Rectangle(r.Left, r.Top, w, ht);
+				Rectangle inter = Rectangle.Intersect(wr, target);
+				long interArea = inter.IsEmpty ? 0 : (long)inter.Width * inter.Height;
+				if (interArea > 0)
+				{
+					long targetArea = (long)target.Width * target.Height;
+					long unionArea = Math.Max(1, area + targetArea - interArea);
+					double iou = (double)interArea / unionArea;
+					return 1000.0 + iou * 1000.0;
+				}
+				// No overlap with target monitor: strongly penalize, prefer primary as fallback
+				bool isPrim = Math.Abs(r.Left) < 64 && Math.Abs(r.Top) < 64;
+				return (isPrim ? 100.0 : 0.0) + Math.Min(99.0, area / 1_000_000.0);
+			}
+			// No explicit targetBounds: strictly prefer Windows primary monitor (origin ~ 0,0) over larger secondary screens
+			bool primaryBonus = Math.Abs(r.Left) < 64 && Math.Abs(r.Top) < 64;
+			return (primaryBonus ? 1000.0 : 0.0) + Math.Min(999.0, area / 100_000.0);
+		}
 
 		void Inspect(IntPtr h, bool underDesktopHost)
 		{
@@ -208,19 +237,18 @@ internal static class DesktopWallpaperCapture
 			{
 				return;
 			}
-			long area = (long)w * ht;
-			bool primaryBonus = Math.Abs(r.Left) < 64 && Math.Abs(r.Top) < 64;
+			double score = ScoreWindow(r);
 			if (underDesktopHost)
 			{
-				if (area > bestDesktopArea || (area == bestDesktopArea && primaryBonus))
+				if (score > bestDesktopScore)
 				{
-					bestDesktopArea = area;
+					bestDesktopScore = score;
 					bestDesktopChild = h;
 				}
 			}
-			else if (area > bestAnyArea || (area == bestAnyArea && primaryBonus))
+			else if (score > bestAnyScore)
 			{
-				bestAnyArea = area;
+				bestAnyScore = score;
 				bestAny = h;
 			}
 		}

@@ -674,8 +674,21 @@ public class Engine
 
 	private DateTime _weExeTime = DateTime.MinValue;
 
-	/// <summary>What WE shows right now on each monitor (from WE's config.json, so hand-picked wallpapers count too).</summary>
+	/// <summary>What WE shows right now on each monitor (from WE's config.json + live playlist query).</summary>
 	public List<CurrentWallpaper.Item> CurrentWallpapers()
+	{
+		EnsureWeExeCached();
+		return CurrentWallpaper.Read(_weExe);
+	}
+
+	/// <summary>Queries live WE playlist wallpapers for connected monitors (call on a worker thread).</summary>
+	public void RefreshLiveWallpapers(bool force = false)
+	{
+		EnsureWeExeCached();
+		CurrentWallpaper.RefreshLiveOverrides(_weExe, force);
+	}
+
+	private void EnsureWeExeCached()
 	{
 		if (_weExe == null || (DateTime.UtcNow - _weExeTime).TotalMinutes > 1.0)
 		{
@@ -689,7 +702,6 @@ public class Engine
 			}
 			_weExeTime = DateTime.UtcNow;
 		}
-		return CurrentWallpaper.Read(_weExe);
 	}
 
 	/// <summary>Title of the last wallpaper put on (history), for the main window after a restart.</summary>

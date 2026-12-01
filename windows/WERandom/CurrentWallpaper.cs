@@ -1,18 +1,44 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Windows.Forms;
 
 namespace WERandom;
 
 /// <summary>
 /// What Wallpaper Engine is showing right now, per monitor, read from WE's own config.json
-/// (user → general → wallpaperconfig → selectedwallpapers). This also catches wallpapers picked by hand in WE.
+/// (user → general → wallpaperconfig → selectedwallpapers) and overlaid with live
+/// <c>-control getWallpaper</c> query results when WE's built-in playlist rotates wallpapers.
 /// </summary>
 public static class CurrentWallpaper
 {
+	public sealed class MonitorInfo
+	{
+		/// <summary>WE-style device path, e.g. //?/DISPLAY#GSM5B8F#...#{guid}</summary>
+		public string DeviceKey = "";
+
+		/// <summary>Windows GDI display name, e.g. \\.\DISPLAY1</summary>
+		public string DisplayName = "";
+
+		/// <summary>Friendly model name from EDID, e.g. "LG ULTRAGEAR"</summary>
+		public string Label = "";
+
+		public bool IsPrimary;
+
+		public Rectangle Bounds;
+
+		public int Index;
+
+		public string DisplayLabel =>
+			Label
+			+ (Bounds.Width > 0 && Bounds.Height > 0 ? " · " + Bounds.Width + "×" + Bounds.Height : "")
+			+ (IsPrimary ? "（Windows 主屏）" : "");
+	}
+
 	public sealed class Item
 	{
 		/// <summary>WE's monitor key, e.g. //?/DISPLAY#AOCA611#...</summary>
@@ -21,11 +47,17 @@ public static class CurrentWallpaper
 		/// <summary>Short name for the screen, e.g. "AOC 27G2" or "AOC".</summary>
 		public string Monitor = "";
 
+		public bool IsPrimary;
+
+		public Rectangle Bounds;
+
 		public string Id = "";
 
 		public string Title = "";
 
 		public string Folder = "";
+
+		public string FilePath = "";
 
 		/// <summary>preview.jpg / .gif / .png in the wallpaper folder, or null.</summary>
 		public string PreviewPath;
@@ -33,7 +65,19 @@ public static class CurrentWallpaper
 		public bool IsWorkshop;
 	}
 
+	private sealed class LiveOverride
+	{
+		public string FilePath;
+		public DateTime ConfigMtimeUtc;
+	}
+
 	private static readonly object Lock = new object();
+
+	private static readonly Dictionary<string, LiveOverride> LiveOverrides = new Dictionary<string, LiveOverride>(StringComparer.OrdinalIgnoreCase);
+
+	private static int _liveVersion;
+
+	private static long _lastRefreshAllMs;
 
 	private static string _cachedPath;
 
@@ -41,9 +85,189 @@ public static class CurrentWallpaper
 
 	private static string _cachedActive;
 
+	private static int _cachedLiveVersion = -1;
+
 	private static List<Item> _cached = new List<Item>();
 
 	private static Dictionary<string, string> _monitorNames;
+
+	public static string NormalizeKey(string path)
+	{
+		return string.IsNullOrWhiteSpace(path) ? "" : path.Trim().Replace('\\', '/').ToLowerInvariant();
+	}
+
+	public static string LabelForKey(string monitorKey)
+	{
+		if (string.IsNullOrWhiteSpace(monitorKey))
+		{
+			return "";
+		}
+		return MonitorLabel(monitorKey, MonitorNames());
+	}
+
+	public static void SetLiveOverride(string monitorKey, string filePath, DateTime configMtimeUtc)
+	{
+		string norm = NormalizeKey(monitorKey);
+		if (string.IsNullOrEmpty(norm) || string.IsNullOrWhiteSpace(filePath))
+		{
+			return;
+		}
+		lock (Lock)
+		{
+			if (LiveOverrides.TryGetValue(norm, out LiveOverride existing)
+				&& string.Equals(existing.FilePath, filePath, StringComparison.OrdinalIgnoreCase)
+				&& existing.ConfigMtimeUtc == configMtimeUtc)
+			{
+				return;
+			}
+			LiveOverrides[norm] = new LiveOverride { FilePath = filePath, ConfigMtimeUtc = configMtimeUtc };
+			_liveVersion++;
+		}
+	}
+
+	public static string GetLiveOverride(string monitorKey, DateTime configMtimeUtc)
+	{
+		string norm = NormalizeKey(monitorKey);
+		if (string.IsNullOrEmpty(norm))
+		{
+			return null;
+		}
+		lock (Lock)
+		{
+			if (LiveOverrides.TryGetValue(norm, out LiveOverride ov) && ov.ConfigMtimeUtc == configMtimeUtc)
+			{
+				return ov.FilePath;
+			}
+		}
+		return null;
+	}
+
+	/// <summary>Queries live wallpaper paths for all currently connected monitors (rate-limited; safe for worker thread).</summary>
+	public static void RefreshLiveOverrides(string weExe, bool force = false)
+	{
+		if (string.IsNullOrEmpty(weExe) || !File.Exists(weExe) || !WeLiveQuery.IsWallpaperEngineRunning())
+		{
+			return;
+		}
+		long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+		lock (Lock)
+		{
+			if (!force && nowMs - _lastRefreshAllMs < 2500)
+			{
+				return;
+			}
+			_lastRefreshAllMs = nowMs;
+		}
+		string cfg = Path.Combine(Path.GetDirectoryName(weExe) ?? "", "config.json");
+		if (!File.Exists(cfg))
+		{
+			return;
+		}
+		DateTime mtime = File.GetLastWriteTimeUtc(cfg);
+		List<Item> items = Read(weExe);
+		List<MonitorInfo> connected = GetConnectedMonitors();
+		foreach (Item it in items)
+		{
+			if (string.IsNullOrEmpty(it.MonitorKey))
+			{
+				continue;
+			}
+			MonitorInfo mi = connected.FirstOrDefault(m => string.Equals(NormalizeKey(m.DeviceKey), NormalizeKey(it.MonitorKey), StringComparison.Ordinal));
+			int idx = mi != null ? mi.Index : -1;
+			string live = WeLiveQuery.QueryWallpaperPath(weExe, it.MonitorKey, idx);
+			if (!string.IsNullOrEmpty(live))
+			{
+				SetLiveOverride(it.MonitorKey, live, mtime);
+			}
+		}
+	}
+
+	/// <summary>Returns all connected active physical monitors with Primary flag, bounds, and EDID label.</summary>
+	public static List<MonitorInfo> GetConnectedMonitors()
+	{
+		var result = new List<MonitorInfo>();
+		try
+		{
+			Screen[] screens;
+			try
+			{
+				screens = Screen.AllScreens;
+			}
+			catch
+			{
+				screens = Array.Empty<Screen>();
+			}
+			Dictionary<string, string> names = MonitorNames();
+			var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+			for (uint a = 0; a < 32; a++)
+			{
+				var adapter = new DisplayDevice { cb = Marshal.SizeOf(typeof(DisplayDevice)) };
+				if (!EnumDisplayDevices(null, a, ref adapter, 0))
+				{
+					break;
+				}
+				if ((adapter.StateFlags & Active) == 0)
+				{
+					continue;
+				}
+				bool adapterPrimary = (adapter.StateFlags & PrimaryDevice) != 0;
+				Screen matchedScreen = null;
+				int screenIdx = -1;
+				for (int si = 0; si < screens.Length; si++)
+				{
+					if (string.Equals(screens[si].DeviceName, adapter.DeviceName, StringComparison.OrdinalIgnoreCase))
+					{
+						matchedScreen = screens[si];
+						screenIdx = si;
+						break;
+					}
+				}
+				bool isPrimary = adapterPrimary || (matchedScreen != null && matchedScreen.Primary);
+				Rectangle bounds = matchedScreen != null ? matchedScreen.Bounds : Rectangle.Empty;
+
+				for (uint m = 0; m < 16; m++)
+				{
+					var monitor = new DisplayDevice { cb = Marshal.SizeOf(typeof(DisplayDevice)) };
+					if (!EnumDisplayDevices(adapter.DeviceName, m, ref monitor, GetDeviceInterfaceName))
+					{
+						break;
+					}
+					if ((monitor.StateFlags & Active) != 0 && !string.IsNullOrEmpty(monitor.DeviceID))
+					{
+						string weKey = monitor.DeviceID.Replace('\\', '/');
+						string norm = NormalizeKey(weKey);
+						if (!seen.Add(norm))
+						{
+							continue;
+						}
+						result.Add(new MonitorInfo
+						{
+							DeviceKey = weKey,
+							DisplayName = adapter.DeviceName ?? "",
+							Label = MonitorLabel(weKey, names),
+							IsPrimary = isPrimary,
+							Bounds = bounds,
+							Index = screenIdx >= 0 ? screenIdx : result.Count
+						});
+					}
+				}
+			}
+		}
+		catch
+		{
+		}
+
+		result.Sort((x, y) =>
+		{
+			int p = y.IsPrimary.CompareTo(x.IsPrimary);
+			if (p != 0) return p;
+			int lx = x.Bounds.Left.CompareTo(y.Bounds.Left);
+			if (lx != 0) return lx;
+			return x.Bounds.Top.CompareTo(y.Bounds.Top);
+		});
+		return result;
+	}
 
 	/// <summary>Current wallpapers; re-reads config.json only when it changed. Never throws.</summary>
 	public static List<Item> Read(string weExe)
@@ -60,32 +284,82 @@ public static class CurrentWallpaper
 				return new List<Item>();
 			}
 			DateTime mtime = File.GetLastWriteTimeUtc(cfg);
-			HashSet<string> active = ActiveMonitors();
-			string activeKey = string.Join("|", active.OrderBy(x => x));
+			List<MonitorInfo> connected = GetConnectedMonitors();
+			var connectedByKey = new Dictionary<string, MonitorInfo>(StringComparer.OrdinalIgnoreCase);
+			foreach (MonitorInfo mi in connected)
+			{
+				string nk = NormalizeKey(mi.DeviceKey);
+				if (!connectedByKey.ContainsKey(nk))
+				{
+					connectedByKey[nk] = mi;
+				}
+			}
+			string activeKey = string.Join("|", connected.Select(m => NormalizeKey(m.DeviceKey) + ":" + (m.IsPrimary ? "P" : "S") + ":" + m.Bounds.Left + "," + m.Bounds.Top + "," + m.Bounds.Width + "x" + m.Bounds.Height));
+			int liveVer;
 			lock (Lock)
 			{
-				if (cfg == _cachedPath && mtime == _cachedTime && activeKey == _cachedActive)
+				liveVer = _liveVersion;
+				if (cfg == _cachedPath && mtime == _cachedTime && activeKey == _cachedActive && liveVer == _cachedLiveVersion)
 				{
 					return _cached;
 				}
 			}
+
 			string text = ReadShared(cfg);
 			List<Item> items = Parse(text);
-			// WE keeps the wallpaper of every monitor it has ever seen; show only the ones connected now
-			// (keys are monitor device paths like //?/DISPLAY#DELA0F4#...#{guid})
-			if (active.Count > 0)
+			// WE keeps the wallpaper of every monitor it has ever seen (including legacy Monitor0).
+			// When active physical //?/ monitors match, show only those connected physical monitors.
+			if (connectedByKey.Count > 0)
 			{
-				List<Item> shown = items.Where(i => !i.MonitorKey.StartsWith("//?/", StringComparison.Ordinal) || active.Contains(Normalize(i.MonitorKey))).ToList();
-				if (shown.Count > 0)
+				List<Item> hwShown = items.Where(i => i.MonitorKey.StartsWith("//?/", StringComparison.Ordinal) && connectedByKey.ContainsKey(NormalizeKey(i.MonitorKey))).ToList();
+				if (hwShown.Count > 0)
 				{
-					items = shown;
+					items = hwShown;
+				}
+				else
+				{
+					List<Item> shown = items.Where(i => !i.MonitorKey.StartsWith("//?/", StringComparison.Ordinal) || connectedByKey.ContainsKey(NormalizeKey(i.MonitorKey))).ToList();
+					if (shown.Count > 0)
+					{
+						items = shown;
+					}
 				}
 			}
+
+			foreach (Item it in items)
+			{
+				string nk = NormalizeKey(it.MonitorKey);
+				if (connectedByKey.TryGetValue(nk, out MonitorInfo mi))
+				{
+					it.IsPrimary = mi.IsPrimary;
+					it.Bounds = mi.Bounds;
+					if (!string.IsNullOrEmpty(mi.Label))
+					{
+						it.Monitor = mi.Label;
+					}
+				}
+				string liveFile = GetLiveOverride(it.MonitorKey, mtime);
+				if (!string.IsNullOrEmpty(liveFile))
+				{
+					ApplyFileToItem(it, liveFile);
+				}
+			}
+
+			items.Sort((x, y) =>
+			{
+				int p = y.IsPrimary.CompareTo(x.IsPrimary);
+				if (p != 0) return p;
+				int lx = x.Bounds.Left.CompareTo(y.Bounds.Left);
+				if (lx != 0) return lx;
+				return x.Bounds.Top.CompareTo(y.Bounds.Top);
+			});
+
 			lock (Lock)
 			{
 				_cachedPath = cfg;
 				_cachedTime = mtime;
 				_cachedActive = activeKey;
+				_cachedLiveVersion = liveVer;
 				_cached = items;
 			}
 			return items;
@@ -140,52 +414,60 @@ public static class CurrentWallpaper
 			{
 				continue;
 			}
-			string folder = Path.GetDirectoryName(file.Replace('/', Path.DirectorySeparatorChar)) ?? "";
 			var item = new Item
 			{
 				MonitorKey = key,
-				Monitor = MonitorLabel(key, names),
-				Folder = folder,
-				Id = Path.GetFileName(folder),
-				IsWorkshop = folder.Replace('\\', '/').IndexOf("/workshop/content/431960/", StringComparison.OrdinalIgnoreCase) >= 0
+				Monitor = MonitorLabel(key, names)
 			};
-			item.Title = item.Id;
-			try
-			{
-				string project = Path.Combine(folder, "project.json");
-				if (File.Exists(project))
-				{
-					JObj p = Json.ParseObj(File.ReadAllText(project, Encoding.UTF8));
-					string t = p.Str("title");
-					if (t.Length > 0)
-					{
-						item.Title = t;
-					}
-					string pv = p.Str("preview");
-					if (pv.Length > 0 && File.Exists(Path.Combine(folder, pv)))
-					{
-						item.PreviewPath = Path.Combine(folder, pv);
-					}
-				}
-			}
-			catch
-			{
-			}
-			if (item.PreviewPath == null)
-			{
-				foreach (string n in new[] { "preview.jpg", "preview.gif", "preview.png", "preview.jpeg" })
-				{
-					string p = Path.Combine(folder, n);
-					if (File.Exists(p))
-					{
-						item.PreviewPath = p;
-						break;
-					}
-				}
-			}
+			ApplyFileToItem(item, file);
 			list.Add(item);
 		}
 		return list;
+	}
+
+	private static void ApplyFileToItem(Item item, string file)
+	{
+		string normFile = file.Replace('/', Path.DirectorySeparatorChar);
+		string folder = Directory.Exists(normFile) ? normFile : (Path.GetDirectoryName(normFile) ?? "");
+		item.FilePath = normFile;
+		item.Folder = folder;
+		item.Id = Path.GetFileName(folder);
+		item.IsWorkshop = folder.Replace('\\', '/').IndexOf("/workshop/content/431960/", StringComparison.OrdinalIgnoreCase) >= 0;
+		item.Title = item.Id;
+		item.PreviewPath = null;
+		try
+		{
+			string project = Path.Combine(folder, "project.json");
+			if (File.Exists(project))
+			{
+				JObj p = Json.ParseObj(File.ReadAllText(project, Encoding.UTF8));
+				string t = p.Str("title");
+				if (t.Length > 0)
+				{
+					item.Title = t;
+				}
+				string pv = p.Str("preview");
+				if (pv.Length > 0 && File.Exists(Path.Combine(folder, pv)))
+				{
+					item.PreviewPath = Path.Combine(folder, pv);
+				}
+			}
+		}
+		catch
+		{
+		}
+		if (item.PreviewPath == null)
+		{
+			foreach (string n in new[] { "preview.jpg", "preview.gif", "preview.png", "preview.jpeg" })
+			{
+				string p = Path.Combine(folder, n);
+				if (File.Exists(p))
+				{
+					item.PreviewPath = p;
+					break;
+				}
+			}
+		}
 	}
 
 	[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -215,44 +497,7 @@ public static class CurrentWallpaper
 
 	private const int Active = 1;
 
-	/// <summary>Device paths of the monitors that are connected and in use now (same form as WE's keys). Empty when it fails.</summary>
-	private static HashSet<string> ActiveMonitors()
-	{
-		var set = new HashSet<string>();
-		try
-		{
-			for (uint a = 0; a < 32; a++)
-			{
-				var adapter = new DisplayDevice { cb = Marshal.SizeOf(typeof(DisplayDevice)) };
-				if (!EnumDisplayDevices(null, a, ref adapter, 0))
-				{
-					break;
-				}
-				for (uint m = 0; m < 16; m++)
-				{
-					var monitor = new DisplayDevice { cb = Marshal.SizeOf(typeof(DisplayDevice)) };
-					if (!EnumDisplayDevices(adapter.DeviceName, m, ref monitor, GetDeviceInterfaceName))
-					{
-						break;
-					}
-					if ((monitor.StateFlags & Active) != 0 && !string.IsNullOrEmpty(monitor.DeviceID))
-					{
-						set.Add(Normalize(monitor.DeviceID));
-					}
-				}
-			}
-		}
-		catch
-		{
-			set.Clear();
-		}
-		return set;
-	}
-
-	private static string Normalize(string path)
-	{
-		return path.Replace('\\', '/').ToLowerInvariant();
-	}
+	private const int PrimaryDevice = 4;
 
 	/// <summary>"//?/DISPLAY#AOCA611#5&amp;..." → friendly name from the monitor's EDID, or the maker code.</summary>
 	private static string MonitorLabel(string key, Dictionary<string, string> names)

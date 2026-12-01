@@ -346,6 +346,18 @@
                                     </ui:CardControl.Header>
                                     <ui:ToggleSwitch x:Name="BgVideoEnabled"/>
                                 </ui:CardControl>
+                                <ui:CardControl Icon="{ui:SymbolIcon Desktop24}">
+                                    <ui:CardControl.Header>
+                                        <StackPanel>
+                                            <TextBlock Text="同步目标显示器（主屏）"/>
+                                            <TextBlock Text="本地视频直出与桌面实时镜像均以此屏幕为准；选择后立即生效" Style="{StaticResource Muted}" TextWrapping="Wrap" MaxWidth="460"/>
+                                        </StackPanel>
+                                    </ui:CardControl.Header>
+                                    <StackPanel Orientation="Horizontal">
+                                        <ComboBox x:Name="BgVideoMonitor" MinWidth="240" SelectionChanged="BgVideoMonitor_Changed"/>
+                                        <ui:Button Icon="{ui:SymbolIcon ArrowClockwise24}" ToolTip="刷新已连接显示器列表" Margin="6,0,0,0" Click="BgVideoMonitorRefresh_Click"/>
+                                    </StackPanel>
+                                </ui:CardControl>
                                 <ui:CardControl Icon="{ui:SymbolIcon ArrowSync24}">
                                     <ui:CardControl.Header>
                                         <StackPanel>

@@ -188,6 +188,10 @@ public partial class MainWindow : FluentWindow
 		{
 			EnsureWorkshop().Start();
 		}
+		if (idx == 1)
+		{
+			RefreshBgVideoMonitorOptions();
+		}
 		if (idx == 3)
 		{
 			RefreshPreview();
@@ -304,6 +308,7 @@ public partial class MainWindow : FluentWindow
 		{
 			Config cfg = _engine.Cfg;
 			BgVideoEnabled.IsChecked = cfg.BgVideoEnabled;
+			PopulateBgVideoMonitorList(cfg.BgVideoMonitor);
 			BgVideoSyncMode.SelectedIndex = cfg.BgVideoSyncMode == "desktop_stream" ? 1 : 0;
 			BgVideoStreamFpsSlider.Value = Math.Min(60, Math.Max(5, cfg.BgVideoStreamFps));
 			BgVideoStreamWidthSlider.Value = Math.Min(2560, Math.Max(640, cfg.BgVideoStreamMaxWidth));
@@ -344,6 +349,100 @@ public partial class MainWindow : FluentWindow
 		BgVideoSidebarText.Text = ((int)Math.Round(BgVideoSidebarSlider.Value)) + "%";
 		BgVideoAuxText.Text = ((int)Math.Round(BgVideoAuxSlider.Value)) + "%";
 		BgVideoCardText.Text = ((int)Math.Round(BgVideoCardSlider.Value)) + "%";
+	}
+
+	private void PopulateBgVideoMonitorList(string selectedKey)
+	{
+		if (BgVideoMonitor == null)
+		{
+			return;
+		}
+		string normSel = CurrentWallpaper.NormalizeKey(selectedKey);
+		List<CurrentWallpaper.MonitorInfo> monitors = CurrentWallpaper.GetConnectedMonitors();
+		CurrentWallpaper.MonitorInfo primary = monitors.FirstOrDefault(m => m.IsPrimary) ?? monitors.FirstOrDefault();
+
+		BgVideoMonitor.Items.Clear();
+		string autoLabel = primary != null
+			? ("自动跟随 Windows 主显示器（" + primary.Label + "）")
+			: "自动跟随 Windows 主显示器";
+		var autoItem = new ComboBoxItem { Content = autoLabel, Tag = "" };
+		BgVideoMonitor.Items.Add(autoItem);
+
+		ComboBoxItem toSelect = autoItem;
+		foreach (CurrentWallpaper.MonitorInfo m in monitors)
+		{
+			var item = new ComboBoxItem { Content = m.DisplayLabel, Tag = m.DeviceKey };
+			BgVideoMonitor.Items.Add(item);
+			if (!string.IsNullOrEmpty(normSel) && string.Equals(CurrentWallpaper.NormalizeKey(m.DeviceKey), normSel, StringComparison.Ordinal))
+			{
+				toSelect = item;
+			}
+		}
+
+		if (!string.IsNullOrEmpty(normSel) && normSel != "primary" && normSel != "auto" && toSelect == autoItem)
+		{
+			string savedLabel = CurrentWallpaper.LabelForKey(selectedKey);
+			if (string.IsNullOrEmpty(savedLabel))
+			{
+				savedLabel = selectedKey;
+			}
+			var offlineItem = new ComboBoxItem { Content = savedLabel + "（当前未连接，自动回退主屏）", Tag = selectedKey.Trim() };
+			BgVideoMonitor.Items.Add(offlineItem);
+			toSelect = offlineItem;
+		}
+
+		BgVideoMonitor.SelectedItem = toSelect;
+	}
+
+	private void RefreshBgVideoMonitorOptions()
+	{
+		bool prev = _bgSyncing;
+		_bgSyncing = true;
+		try
+		{
+			PopulateBgVideoMonitorList(_engine.Cfg.BgVideoMonitor);
+		}
+		finally
+		{
+			_bgSyncing = prev;
+		}
+	}
+
+	private string SelectedBgVideoMonitorKey()
+	{
+		if (BgVideoMonitor?.SelectedItem is ComboBoxItem item && item.Tag is string key)
+		{
+			return key.Trim();
+		}
+		return "";
+	}
+
+	private void BgVideoMonitor_Changed(object sender, SelectionChangedEventArgs e)
+	{
+		if (!_appearanceReady || _bgSyncing)
+		{
+			return;
+		}
+		string key = SelectedBgVideoMonitorKey();
+		if (string.Equals((_engine.Cfg.BgVideoMonitor ?? "").Trim(), key, StringComparison.OrdinalIgnoreCase))
+		{
+			return;
+		}
+		_engine.Cfg.BgVideoMonitor = key;
+		try
+		{
+			_engine.Cfg.Save(_engine.ConfigPath);
+		}
+		catch
+		{
+		}
+		_app?.BgVideo?.ApplyConfig();
+		UpdateBgVideoStatus();
+	}
+
+	private void BgVideoMonitorRefresh_Click(object sender, RoutedEventArgs e)
+	{
+		RefreshBgVideoMonitorOptions();
 	}
 
 	private void BgVideoSyncMode_Changed(object sender, SelectionChangedEventArgs e)
@@ -501,6 +600,7 @@ public partial class MainWindow : FluentWindow
 			string sig = null;
 			try
 			{
+				_engine.RefreshLiveWallpapers(force);
 				List<CurrentWallpaper.Item> items = _engine.CurrentWallpapers();
 				sig = string.Join("|", items.Select(i => i.MonitorKey + "=" + i.Folder + "/" + i.Title));
 				if (force || sig != _nowSig)
@@ -910,6 +1010,7 @@ public partial class MainWindow : FluentWindow
 		cfg.Tiers = tiers.OrderBy(t => t.MaxMonths).ToList();
 		cfg.OlderWeight = Older.Value ?? 0;
 		cfg.BgVideoEnabled = BgVideoEnabled.IsChecked == true;
+		cfg.BgVideoMonitor = SelectedBgVideoMonitorKey();
 		cfg.BgVideoSyncMode = BgVideoSyncMode.SelectedIndex == 1 ? "desktop_stream" : "direct";
 		cfg.BgVideoStreamFps = Math.Min(60, Math.Max(5, (int)Math.Round(BgVideoStreamFpsSlider.Value)));
 		cfg.BgVideoStreamMaxWidth = Math.Min(2560, Math.Max(640, (int)Math.Round(BgVideoStreamWidthSlider.Value)));

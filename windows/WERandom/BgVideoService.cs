@@ -130,6 +130,7 @@ public sealed class BgVideoService : IDisposable
 	private ActiveInfo _active;
 	private DesktopInfo _desktop;
 	private string _activePlaylistName = "";
+	private string _activeMonitorLabel = "";
 	private string _lastUnsupportedDesktopKey = "";
 	private string _lastCurrentJson = "";
 	private string _lastError = "";
@@ -139,6 +140,9 @@ public sealed class BgVideoService : IDisposable
 	private double _actualStreamFps;
 	private string _watchedConfigDir = "";
 	private int _streamSessionId;
+	private int _captureTargetVersion;
+	private long _lastLivePollMs;
+	private int _livePollBusy;
 	private int _refreshingFlag;
 	private int _refreshQueuedFlag;
 
@@ -172,6 +176,7 @@ public sealed class BgVideoService : IDisposable
 					return "未运行";
 				}
 				string addr = "http://127.0.0.1:" + _listeningPort;
+				string monTag = string.IsNullOrEmpty(_activeMonitorLabel) ? "" : (" · " + _activeMonitorLabel);
 				if (IsDesktopStreamMode())
 				{
 					string warn = string.IsNullOrEmpty(_streamWarning) ? "" : " · " + _streamWarning;
@@ -180,7 +185,7 @@ public sealed class BgVideoService : IDisposable
 					string fpsText = _actualStreamFps > 0.5
 						? (eng + "实际 " + _actualStreamFps.ToString("0.0", CultureInfo.InvariantCulture) + " / 目标 " + _engine.Cfg.BgVideoStreamFps + " fps")
 						: ("目标 " + _engine.Cfg.BgVideoStreamFps + " fps，等待前端连接");
-					return "运行中（桌面实时镜像 · " + fpsText + "）· " + addr + title + warn;
+					return "运行中（桌面实时镜像" + monTag + " · " + fpsText + "）· " + addr + title + warn;
 				}
 				if (_active != null)
 				{
@@ -191,16 +196,16 @@ public sealed class BgVideoService : IDisposable
 							? ("（桌面当前为 " + _desktop.Type + "，已限定在播放列表「" + _activePlaylistName + "」内）")
 							: ("（桌面当前为 " + _desktop.Type + "，已跳过）");
 					}
-					return "运行中 · " + addr + " · 当前视频：" + _active.Title + extra;
+					return "运行中 · " + addr + monTag + " · 当前视频：" + _active.Title + extra;
 				}
 				if (_desktop != null && _desktop.Skipped)
 				{
 					string detail = !string.IsNullOrEmpty(_activePlaylistName)
 						? ("（播放列表「" + _activePlaylistName + "」中暂无可播视频）")
 						: "（暂无可播视频）";
-					return "运行中 · " + addr + " · 桌面当前为 " + _desktop.Type + detail;
+					return "运行中 · " + addr + monTag + " · 桌面当前为 " + _desktop.Type + detail;
 				}
-				return "运行中 · " + addr;
+				return "运行中 · " + addr + monTag;
 			}
 		}
 	}
@@ -242,6 +247,7 @@ public sealed class BgVideoService : IDisposable
 			_pollTimer = new Timer(_ => PollFiles(), null, 500, 500);
 			_heartbeatTimer = new Timer(_ => SendHeartbeats(), null, 25000, 25000);
 			RefreshNow();
+			PollLiveWallpaperAsync(force: true);
 			_engine.Log.Log("背景视频同步服务已启动：http://127.0.0.1:" + port);
 		}
 		catch (Exception ex)
@@ -298,6 +304,8 @@ public sealed class BgVideoService : IDisposable
 			return;
 		}
 		ConfigureWatchers();
+		Interlocked.Increment(ref _captureTargetVersion);
+		Interlocked.Exchange(ref _lastLivePollMs, 0);
 		lock (_stateLock)
 		{
 			_lastUnsupportedDesktopKey = "";
@@ -313,6 +321,7 @@ public sealed class BgVideoService : IDisposable
 		}
 		BroadcastSettings();
 		RefreshAsync();
+		PollLiveWallpaperAsync(force: true);
 		RaiseStateChanged();
 	}
 
@@ -424,6 +433,7 @@ public sealed class BgVideoService : IDisposable
 			if (_running)
 			{
 				ScheduleRefresh(50);
+				PollLiveWallpaperAsync(force: true);
 			}
 		});
 	}
@@ -549,7 +559,124 @@ public sealed class BgVideoService : IDisposable
 		if (changed)
 		{
 			ScheduleRefresh(200);
+			PollLiveWallpaperAsync(force: true);
 		}
+		else
+		{
+			PollLiveWallpaperAsync(force: false);
+		}
+	}
+
+	private void PollLiveWallpaperAsync(bool force)
+	{
+		if (!_running)
+		{
+			return;
+		}
+		long nowMs = UtcNowMs();
+		long lastMs = Interlocked.Read(ref _lastLivePollMs);
+		if (!force && nowMs - lastMs < 3000)
+		{
+			return;
+		}
+		if (Interlocked.Exchange(ref _livePollBusy, 1) == 1)
+		{
+			return;
+		}
+		Interlocked.Exchange(ref _lastLivePollMs, nowMs);
+		ThreadPool.QueueUserWorkItem(delegate
+		{
+			try
+			{
+				if (!_running || !WeLiveQuery.IsWallpaperEngineRunning())
+				{
+					return;
+				}
+				string weExe = ResolveWeExePath();
+				string weCfgPath = ResolveWeConfigPath();
+				if (string.IsNullOrEmpty(weExe) || !File.Exists(weExe) || string.IsNullOrEmpty(weCfgPath) || !File.Exists(weCfgPath))
+				{
+					return;
+				}
+				DateTime cfgMtime = File.GetLastWriteTimeUtc(weCfgPath);
+				JObj weCfg = ReadJsonObjRetry(weCfgPath, 2);
+				string preferred = ResolvePreferredMonitorKey(out _, out int monIdx);
+				SelectDesktopSelection(weCfg, preferred, out string matchedKey, out string cfgFile, out _);
+				string queryKey = !string.IsNullOrEmpty(matchedKey) ? matchedKey : preferred;
+				string livePath = WeLiveQuery.QueryWallpaperPath(weExe, queryKey, monIdx);
+				if (string.IsNullOrEmpty(livePath) || string.IsNullOrEmpty(queryKey))
+				{
+					return;
+				}
+				string prevLive = CurrentWallpaper.GetLiveOverride(queryKey, cfgMtime);
+				CurrentWallpaper.SetLiveOverride(queryKey, livePath, cfgMtime);
+
+				string effectivePrev = !string.IsNullOrEmpty(prevLive) ? prevLive : cfgFile;
+				string normNew = NormalizePathSafe(livePath);
+				string normPrev = NormalizePathSafe(effectivePrev);
+				if (!string.Equals(normNew, normPrev, StringComparison.OrdinalIgnoreCase))
+				{
+					ScheduleRefresh(50);
+				}
+			}
+			catch
+			{
+			}
+			finally
+			{
+				Interlocked.Exchange(ref _livePollBusy, 0);
+			}
+		});
+	}
+
+	private static string NormalizePathSafe(string path)
+	{
+		if (string.IsNullOrWhiteSpace(path))
+		{
+			return "";
+		}
+		try
+		{
+			return Path.GetFullPath(path.Trim().Replace('/', Path.DirectorySeparatorChar));
+		}
+		catch
+		{
+			return path.Trim();
+		}
+	}
+
+	private string ResolveWeExePath()
+	{
+		try
+		{
+			Paths p = _engine.ResolvePaths();
+			if (!string.IsNullOrEmpty(p.Exe) && File.Exists(p.Exe))
+			{
+				return p.Exe;
+			}
+		}
+		catch
+		{
+		}
+		if (!string.IsNullOrWhiteSpace(_engine.Cfg.WallpaperEnginePath))
+		{
+			string p = _engine.Cfg.WallpaperEnginePath.Trim();
+			if (File.Exists(p))
+			{
+				return p;
+			}
+			string cand64 = Path.Combine(p, "wallpaper64.exe");
+			if (File.Exists(cand64))
+			{
+				return cand64;
+			}
+			string cand32 = Path.Combine(p, "wallpaper32.exe");
+			if (File.Exists(cand32))
+			{
+				return cand32;
+			}
+		}
+		return "";
 	}
 
 	private static string FileSignature(string path)
@@ -682,18 +809,36 @@ public sealed class BgVideoService : IDisposable
 			{
 				throw new FileNotFoundException("找不到 Wallpaper Engine 的 config.json");
 			}
+			DateTime cfgMtimeUtc = File.GetLastWriteTimeUtc(weCfgPath);
 			JObj weCfg = ReadJsonObjRetry(weCfgPath, 5);
 			JObj cache = ReadOptionalJsonObj(_engine.CachePath, 2) ?? new JObj();
 			List<string> history = ReadHistoryIds(_engine.HistoryPath);
 			List<string> projectDirs;
 			List<string> roots = AllowedRoots(out projectDirs);
 
-			string preferredMonitor = ResolvePreferredMonitorKey();
-			SelectDesktopSelection(weCfg, preferredMonitor, out string selectedFile, out ActivePlaylistInfo playlist);
+			string preferredMonitor = ResolvePreferredMonitorKey(out string monitorLabel, out _);
+			SelectDesktopSelection(weCfg, preferredMonitor, out string matchedMonitorKey, out string selectedFile, out ActivePlaylistInfo playlist);
 			if (string.IsNullOrEmpty(selectedFile))
 			{
 				throw new Exception("config.json 中没有 selectedwallpapers[].file");
 			}
+
+			// Overlay live wallpaper path queried from running Wallpaper Engine (catches WE built-in playlist switches)
+			string liveKey = !string.IsNullOrEmpty(matchedMonitorKey) ? matchedMonitorKey : preferredMonitor;
+			string liveOverride = CurrentWallpaper.GetLiveOverride(liveKey, cfgMtimeUtc);
+			if (!string.IsNullOrEmpty(liveOverride) && File.Exists(liveOverride))
+			{
+				selectedFile = liveOverride;
+			}
+
+			if (string.IsNullOrEmpty(monitorLabel) && !string.IsNullOrEmpty(liveKey))
+			{
+				monitorLabel = CurrentWallpaper.LabelForKey(liveKey);
+			}
+			List<CurrentWallpaper.MonitorInfo> connectedNow = CurrentWallpaper.GetConnectedMonitors();
+			string displayMonLabel = (connectedNow.Count > 1 || !string.IsNullOrWhiteSpace(_engine.Cfg.BgVideoMonitor))
+				? (monitorLabel ?? "")
+				: "";
 
 			string selectedFull = Path.GetFullPath(selectedFile.Replace('/', Path.DirectorySeparatorChar));
 			string wallpaperDir = Path.GetDirectoryName(selectedFull) ?? "";
@@ -768,9 +913,15 @@ public sealed class BgVideoService : IDisposable
 			HashSet<string> avoidForRandom = null;
 			HashSet<string> hardAvoidForRandom = null;
 			bool desktopStreamMode = IsDesktopStreamMode();
+			bool labelChanged = false;
 			lock (_stateLock)
 			{
 				_desktop = desktop;
+				if (!string.Equals(_activeMonitorLabel, displayMonLabel, StringComparison.Ordinal))
+				{
+					_activeMonitorLabel = displayMonLabel;
+					labelChanged = true;
+				}
 				_activePlaylistName = playlist.Active ? (playlist.Name.Length > 0 ? playlist.Name : "当前播放列表") : "";
 				_lastError = "";
 
@@ -873,6 +1024,10 @@ public sealed class BgVideoService : IDisposable
 				BroadcastSse("wallpaper", broadcastPayload);
 				RaiseStateChanged();
 			}
+			else if (labelChanged)
+			{
+				RaiseStateChanged();
+			}
 		}
 		catch (Exception ex)
 		{
@@ -883,21 +1038,82 @@ public sealed class BgVideoService : IDisposable
 		}
 	}
 
-	private string ResolvePreferredMonitorKey()
+	private string ResolvePreferredMonitorKey(out string label, out int monitorIndex)
 	{
+		label = "";
+		monitorIndex = -1;
 		try
 		{
+			string configured = (_engine.Cfg.BgVideoMonitor ?? "").Trim();
+			string normConfigured = CurrentWallpaper.NormalizeKey(configured);
+			List<CurrentWallpaper.MonitorInfo> connected = CurrentWallpaper.GetConnectedMonitors();
+
+			// 1. Honor explicit user-selected monitor if connected
+			if (!string.IsNullOrEmpty(normConfigured) && normConfigured != "primary" && normConfigured != "auto")
+			{
+				CurrentWallpaper.MonitorInfo match = connected.FirstOrDefault(m =>
+					string.Equals(CurrentWallpaper.NormalizeKey(m.DeviceKey), normConfigured, StringComparison.Ordinal));
+				if (match != null)
+				{
+					label = match.Label;
+					monitorIndex = match.Index;
+					return match.DeviceKey;
+				}
+			}
+
+			// 2. Auto-follow Windows Primary Monitor
+			CurrentWallpaper.MonitorInfo primary = connected.FirstOrDefault(m => m.IsPrimary) ?? connected.FirstOrDefault();
+			if (primary != null)
+			{
+				label = primary.Label;
+				monitorIndex = primary.Index;
+				return primary.DeviceKey;
+			}
+
+			// 3. Fallback to CurrentWallpapers() when EnumDisplayDevices returns empty
 			List<CurrentWallpaper.Item> curItems = _engine.CurrentWallpapers();
 			if (curItems != null && curItems.Count > 0)
 			{
-				CurrentWallpaper.Item hw = curItems.FirstOrDefault(i => !string.IsNullOrEmpty(i.MonitorKey) && i.MonitorKey.StartsWith("//?/", StringComparison.Ordinal));
-				return (hw ?? curItems[0]).MonitorKey ?? "";
+				CurrentWallpaper.Item pick = curItems.FirstOrDefault(i => i.IsPrimary)
+					?? curItems.FirstOrDefault(i => !string.IsNullOrEmpty(i.MonitorKey) && i.MonitorKey.StartsWith("//?/", StringComparison.Ordinal))
+					?? curItems[0];
+				label = pick.Monitor ?? "";
+				return pick.MonitorKey ?? "";
 			}
 		}
 		catch
 		{
 		}
 		return "";
+	}
+
+	private System.Drawing.Rectangle? ResolveTargetMonitorBounds()
+	{
+		try
+		{
+			string configured = (_engine.Cfg.BgVideoMonitor ?? "").Trim();
+			string normConfigured = CurrentWallpaper.NormalizeKey(configured);
+			List<CurrentWallpaper.MonitorInfo> connected = CurrentWallpaper.GetConnectedMonitors();
+			if (connected.Count == 0)
+			{
+				return null;
+			}
+			CurrentWallpaper.MonitorInfo chosen = null;
+			if (!string.IsNullOrEmpty(normConfigured) && normConfigured != "primary" && normConfigured != "auto")
+			{
+				chosen = connected.FirstOrDefault(m =>
+					string.Equals(CurrentWallpaper.NormalizeKey(m.DeviceKey), normConfigured, StringComparison.Ordinal));
+			}
+			chosen ??= connected.FirstOrDefault(m => m.IsPrimary) ?? connected[0];
+			if (chosen != null && chosen.Bounds.Width > 0 && chosen.Bounds.Height > 0)
+			{
+				return chosen.Bounds;
+			}
+		}
+		catch
+		{
+		}
+		return null;
 	}
 
 	private ActivePlaylistInfo ReadCurrentPlaylist()
@@ -908,7 +1124,7 @@ public sealed class BgVideoService : IDisposable
 			if (!string.IsNullOrEmpty(weCfgPath) && File.Exists(weCfgPath))
 			{
 				JObj weCfg = ReadJsonObjRetry(weCfgPath, 3);
-				SelectDesktopSelection(weCfg, ResolvePreferredMonitorKey(), out _, out ActivePlaylistInfo pl);
+				SelectDesktopSelection(weCfg, ResolvePreferredMonitorKey(out _, out _), out _, out _, out ActivePlaylistInfo pl);
 				return pl;
 			}
 		}
@@ -918,14 +1134,16 @@ public sealed class BgVideoService : IDisposable
 		return new ActivePlaylistInfo();
 	}
 
-	private static void SelectDesktopSelection(JObj root, string preferredMonitorKey, out string selectedFile, out ActivePlaylistInfo playlist)
+	private static void SelectDesktopSelection(JObj root, string preferredMonitorKey, out string matchedKey, out string selectedFile, out ActivePlaylistInfo playlist)
 	{
+		matchedKey = "";
 		selectedFile = "";
 		playlist = new ActivePlaylistInfo();
 		if (root == null)
 		{
 			return;
 		}
+		string normPref = CurrentWallpaper.NormalizeKey(preferredMonitorKey);
 		var users = new List<string>();
 		if (root.Has(Environment.UserName))
 		{
@@ -943,12 +1161,21 @@ public sealed class BgVideoService : IDisposable
 			}
 
 			JObj chosen = null;
-			if (!string.IsNullOrEmpty(preferredMonitorKey) && sel.Has(preferredMonitorKey))
+			if (!string.IsNullOrEmpty(normPref))
 			{
-				JObj candidate = sel.Obj(preferredMonitorKey);
-				if (!string.IsNullOrWhiteSpace(candidate?.Str("file")))
+				foreach (string key in sel.Keys)
 				{
-					chosen = candidate;
+					if (!string.Equals(CurrentWallpaper.NormalizeKey(key), normPref, StringComparison.Ordinal))
+					{
+						continue;
+					}
+					JObj candidate = sel.Obj(key);
+					if (!string.IsNullOrWhiteSpace(candidate?.Str("file")))
+					{
+						chosen = candidate;
+						matchedKey = key;
+						break;
+					}
 				}
 			}
 			if (chosen == null)
@@ -963,6 +1190,7 @@ public sealed class BgVideoService : IDisposable
 					if (!string.IsNullOrWhiteSpace(candidate?.Str("file")))
 					{
 						chosen = candidate;
+						matchedKey = key;
 						break;
 					}
 				}
@@ -975,6 +1203,7 @@ public sealed class BgVideoService : IDisposable
 					if (!string.IsNullOrWhiteSpace(candidate?.Str("file")))
 					{
 						chosen = candidate;
+						matchedKey = key;
 						break;
 					}
 				}
@@ -1732,6 +1961,7 @@ public sealed class BgVideoService : IDisposable
 		o["onUnsupported"] = (cfg.BgVideoOnUnsupported == "hide" || cfg.BgVideoOnUnsupported == "random_video") ? cfg.BgVideoOnUnsupported : "keep_last";
 		o["onDecodeError"] = (cfg.BgVideoOnDecodeError == "preview" || cfg.BgVideoOnDecodeError == "random_video") ? cfg.BgVideoOnDecodeError : "keep_last";
 		o["syncMode"] = cfg.BgVideoSyncMode == "desktop_stream" ? "desktop_stream" : "direct";
+		o["monitor"] = (cfg.BgVideoMonitor ?? "").Trim();
 		o["streamFps"] = Math.Min(60, Math.Max(5, cfg.BgVideoStreamFps));
 		o["streamMaxWidth"] = Math.Min(3840, Math.Max(640, cfg.BgVideoStreamMaxWidth));
 		o["streamQuality"] = Math.Min(95, Math.Max(40, cfg.BgVideoStreamQuality));
@@ -2046,6 +2276,17 @@ public sealed class BgVideoService : IDisposable
 				}
 				needRefresh = true;
 			}
+			if (patch.Has("monitor"))
+			{
+				cfg.BgVideoMonitor = (patch.Str("monitor") ?? "").Trim();
+				Interlocked.Increment(ref _captureTargetVersion);
+				Interlocked.Exchange(ref _lastLivePollMs, 0);
+				lock (_stateLock)
+				{
+					_lastUnsupportedDesktopKey = "";
+				}
+				needRefresh = true;
+			}
 			if (patch.Has("streamFps"))
 			{
 				int v = patch.Int("streamFps", -1);
@@ -2175,6 +2416,7 @@ public sealed class BgVideoService : IDisposable
 			if (needRefresh)
 			{
 				RefreshAsync();
+				PollLiveWallpaperAsync(force: true);
 			}
 		}
 		catch (Exception ex)
@@ -2346,6 +2588,7 @@ public sealed class BgVideoService : IDisposable
 		stream.Flush();
 
 		IntPtr hwnd = IntPtr.Zero;
+		int capturedTargetVer = Volatile.Read(ref _captureTargetVersion);
 		long lastFindTicks = 0;
 		int blackStreak = 0;
 		int framesInSec = 0;
@@ -2374,6 +2617,13 @@ public sealed class BgVideoService : IDisposable
 				int quality = Math.Min(95, Math.Max(40, _engine.Cfg.BgVideoStreamQuality));
 
 				long nowMs = UtcNowMs();
+				int curTargetVer = Volatile.Read(ref _captureTargetVersion);
+				if (curTargetVer != capturedTargetVer)
+				{
+					capturedTargetVer = curTargetVer;
+					hwnd = IntPtr.Zero;
+					lastFindTicks = 0;
+				}
 				if (!DesktopWallpaperCapture.IsValidWindow(hwnd) && nowMs - lastFindTicks >= 1500)
 				{
 					lastFindTicks = nowMs;
@@ -2381,7 +2631,7 @@ public sealed class BgVideoService : IDisposable
 					wgc = null;
 					wgcDisabledForHwnd = false;
 					wgcReceivedFrame = false;
-					hwnd = DesktopWallpaperCapture.FindRenderWindow();
+					hwnd = DesktopWallpaperCapture.FindRenderWindow(ResolveTargetMonitorBounds());
 					if (hwnd == IntPtr.Zero)
 					{
 						SetStreamStatus("", "未找到 Wallpaper Engine 渲染窗口（请确认 WE 正在运行）");

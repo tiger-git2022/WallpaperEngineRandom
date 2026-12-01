@@ -78,6 +78,9 @@ public class Config
 	/// <summary>"direct" (local .mp4 stream) | "desktop_stream" (live MJPEG capture of Wallpaper Engine window).</summary>
 	public string BgVideoSyncMode = "direct";
 
+	/// <summary>"" (auto-follow Windows primary monitor) or WE monitor device key (e.g. //?/DISPLAY#...).</summary>
+	public string BgVideoMonitor = "";
+
 	public int BgVideoStreamFps = 24;
 
 	public int BgVideoStreamMaxWidth = 1600;
@@ -176,6 +179,7 @@ public class Config
 			config.BgVideoOnDecodeError = (onErr == "preview" || onErr == "random_video") ? onErr : "keep_last";
 			string syncMode = bg.Str("syncMode", config.BgVideoSyncMode).ToLowerInvariant();
 			config.BgVideoSyncMode = syncMode == "desktop_stream" ? "desktop_stream" : "direct";
+			config.BgVideoMonitor = (bg.Str("monitor", config.BgVideoMonitor) ?? "").Trim();
 			config.BgVideoStreamFps = Math.Min(60, Math.Max(5, bg.Int("streamFps", config.BgVideoStreamFps)));
 			config.BgVideoStreamMaxWidth = Math.Min(3840, Math.Max(640, bg.Int("streamMaxWidth", config.BgVideoStreamMaxWidth)));
 			config.BgVideoStreamQuality = Math.Min(95, Math.Max(40, bg.Int("streamQuality", config.BgVideoStreamQuality)));
@@ -243,6 +247,7 @@ public class Config
 		bg["onUnsupported"] = (BgVideoOnUnsupported == "hide" || BgVideoOnUnsupported == "random_video") ? BgVideoOnUnsupported : "keep_last";
 		bg["onDecodeError"] = (BgVideoOnDecodeError == "preview" || BgVideoOnDecodeError == "random_video") ? BgVideoOnDecodeError : "keep_last";
 		bg["syncMode"] = BgVideoSyncMode == "desktop_stream" ? "desktop_stream" : "direct";
+		bg["monitor"] = (BgVideoMonitor ?? "").Trim();
 		bg["streamFps"] = Math.Min(60, Math.Max(5, BgVideoStreamFps));
 		bg["streamMaxWidth"] = Math.Min(3840, Math.Max(640, BgVideoStreamMaxWidth));
 		bg["streamQuality"] = Math.Min(95, Math.Max(40, BgVideoStreamQuality));
