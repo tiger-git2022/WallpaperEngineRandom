@@ -12,17 +12,25 @@ namespace WERandom;
 
 /// <summary>
 /// Queries Wallpaper Engine's live playing wallpaper on a given monitor via its official CLI
-/// (<c>wallpaper64.exe -control getWallpaper</c>). Needed because WE's own built-in playlist
-/// rotation does not flush <c>config.json</c> on every automatic switch.
+/// (<c>wallpaper64.exe -control getWallpaper</c>). Uses a strictly headless Windows Pseudo Console
+/// (ConPTY, without <c>CREATE_NO_WINDOW</c> so Windows never spawns a secondary visible
+/// <c>conhost.exe</c>) to capture <c>CONOUT$</c> from GUI-subsystem <c>wallpaper64.exe</c>.
 /// </summary>
 internal static class WeLiveQuery
 {
 	private static readonly Regex AnsiOscRe = new Regex(@"\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)", RegexOptions.Compiled);
 	private static readonly Regex AnsiCsiRe = new Regex(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.Compiled);
 	private static readonly Regex AnsiSingleRe = new Regex(@"\x1B[@-Z\\-_]", RegexOptions.Compiled);
+	private static readonly Regex DrivePathRe = new Regex(@"[A-Za-z]:[/\\][^\r\n""<>|*?]+", RegexOptions.Compiled);
 
-	// 0 = unknown, 1 = direct RedirectStandardOutput works, 2 = ConPTY fallback needed
+	// 0 = unknown, 1 = direct RedirectStandardOutput works, 2 = headless ConPTY works
 	private static volatile int _captureMode;
+	private static volatile bool _directTriedAndEmpty;
+	private static volatile bool _preferMonitorArg;
+	private static int _loggedSuccess;
+	private static int _loggedUnparsed;
+
+	public static Action<string> Log;
 
 	public static bool IsWallpaperEngineRunning()
 	{
@@ -58,26 +66,38 @@ internal static class WeLiveQuery
 			return null;
 		}
 
-		var argCandidates = new List<string>();
 		string safeKey = SanitizeLocation(monitorKey);
-		if (!string.IsNullOrEmpty(safeKey))
+		var candidates = new List<KeyValuePair<bool, string>>();
+		if (_preferMonitorArg && monitorIndex >= 0)
 		{
-			argCandidates.Add("-control getWallpaper -location \"" + safeKey + "\"");
+			candidates.Add(new KeyValuePair<bool, string>(true, "-control getWallpaper -monitor " + monitorIndex));
+			if (!string.IsNullOrEmpty(safeKey))
+			{
+				candidates.Add(new KeyValuePair<bool, string>(false, "-control getWallpaper -location \"" + safeKey + "\""));
+			}
 		}
-		if (monitorIndex >= 0)
+		else
 		{
-			argCandidates.Add("-control getWallpaper -monitor " + monitorIndex);
+			if (!string.IsNullOrEmpty(safeKey))
+			{
+				candidates.Add(new KeyValuePair<bool, string>(false, "-control getWallpaper -location \"" + safeKey + "\""));
+			}
+			if (monitorIndex >= 0)
+			{
+				candidates.Add(new KeyValuePair<bool, string>(true, "-control getWallpaper -monitor " + monitorIndex));
+			}
 		}
-		if (argCandidates.Count == 0)
+		if (candidates.Count == 0)
 		{
-			argCandidates.Add("-control getWallpaper");
+			candidates.Add(new KeyValuePair<bool, string>(false, "-control getWallpaper"));
 		}
 
-		foreach (string args in argCandidates)
+		foreach (var cand in candidates)
 		{
-			string path = QueryOnce(weExe, args);
+			string path = QueryOnce(weExe, cand.Value);
 			if (!string.IsNullOrEmpty(path))
 			{
+				_preferMonitorArg = cand.Key;
 				return NormalizeWallpaperFilePath(path);
 			}
 		}
@@ -87,27 +107,43 @@ internal static class WeLiveQuery
 	private static string QueryOnce(string weExe, string args)
 	{
 		int mode = _captureMode;
-		if (mode != 2)
+		if (mode == 1)
+		{
+			return TryQueryDirect(weExe, args);
+		}
+		if (mode == 2)
+		{
+			return TryQueryViaConPty(weExe, args);
+		}
+
+		if (!_directTriedAndEmpty)
 		{
 			string direct = TryQueryDirect(weExe, args);
 			if (!string.IsNullOrEmpty(direct))
 			{
 				_captureMode = 1;
+				LogOnce(ref _loggedSuccess, "WE 实时壁纸查询已就绪（直接管道模式）");
 				return direct;
 			}
-			if (mode == 1)
-			{
-				return null;
-			}
+			_directTriedAndEmpty = true;
 		}
 
 		string conpty = TryQueryViaConPty(weExe, args);
 		if (!string.IsNullOrEmpty(conpty))
 		{
 			_captureMode = 2;
+			LogOnce(ref _loggedSuccess, "WE 实时壁纸查询已就绪（无头 ConPTY 模式）");
 			return conpty;
 		}
 		return null;
+	}
+
+	private static void LogOnce(ref int flag, string msg)
+	{
+		if (Interlocked.Exchange(ref flag, 1) == 0)
+		{
+			try { Log?.Invoke(msg); } catch { }
+		}
 	}
 
 	private static string TryQueryDirect(string weExe, string args)
@@ -131,7 +167,7 @@ internal static class WeLiveQuery
 			}
 			using var ms = new MemoryStream(512);
 			var readDone = new ManualResetEventSlim(false);
-			ThreadPool.QueueUserWorkItem(_ =>
+			ThreadPool.QueueUserWorkItem(delegate
 			{
 				try
 				{
@@ -151,7 +187,7 @@ internal static class WeLiveQuery
 				return null;
 			}
 			readDone.Wait(500);
-			return ExtractWallpaperPath(ms.ToArray());
+			return ExtractWallpaperPath(ms.ToArray(), logOnFail: false);
 		}
 		catch
 		{
@@ -178,7 +214,7 @@ internal static class WeLiveQuery
 				return null;
 			}
 
-			// Wide pseudo-console (1024 cols) so long wallpaper paths never wrap across lines
+			// Wide headless pseudo-console (1024 cols) so long wallpaper paths never wrap across lines
 			var size = new COORD { X = 1024, Y = 16 };
 			int hr = CreatePseudoConsole(size, inRead.DangerousGetHandle(), outWrite.DangerousGetHandle(), 0, out hPC);
 			if (hr != 0 || hPC == IntPtr.Zero)
@@ -217,13 +253,16 @@ internal static class WeLiveQuery
 			string cmdLine = "cmd.exe /d /c chcp 65001 >nul & start \"\" /b /wait \"" + weExe + "\" " + args;
 			var cmdBuf = new StringBuilder(cmdLine);
 
+			// IMPORTANT: Do NOT pass CREATE_NO_WINDOW alongside PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE!
+			// Combining CREATE_NO_WINDOW with ConPTY causes Windows to detach cmd.exe from the headless
+			// ConPTY, spawning a second non-headless conhost.exe (window flash) and yielding 0 bytes.
 			if (!CreateProcessW(
 				null,
 				cmdBuf,
 				IntPtr.Zero,
 				IntPtr.Zero,
 				false,
-				EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+				EXTENDED_STARTUPINFO_PRESENT,
 				IntPtr.Zero,
 				Path.GetDirectoryName(weExe),
 				ref si,
@@ -235,7 +274,7 @@ internal static class WeLiveQuery
 			var rawOut = new MemoryStream(1024);
 			var readDone = new ManualResetEventSlim(false);
 			SafeFileHandle readerHandle = outRead;
-			ThreadPool.QueueUserWorkItem(_ =>
+			ThreadPool.QueueUserWorkItem(delegate
 			{
 				try
 				{
@@ -268,13 +307,13 @@ internal static class WeLiveQuery
 				try { TerminateProcess(pi.hProcess, 1); } catch { }
 			}
 
-			// Give ConPTY a short moment to flush trailing bytes, then close it to signal EOF
-			Thread.Sleep(40);
+			// Give ConPTY a brief moment to flush trailing bytes, then close it to signal EOF
+			Thread.Sleep(50);
 			ClosePseudoConsole(hPC);
 			hPC = IntPtr.Zero;
 			readDone.Wait(800);
 
-			return ExtractWallpaperPath(rawOut.ToArray());
+			return ExtractWallpaperPath(rawOut.ToArray(), logOnFail: true);
 		}
 		catch
 		{
@@ -294,25 +333,51 @@ internal static class WeLiveQuery
 		}
 	}
 
-	private static string ExtractWallpaperPath(byte[] bytes)
+	private static string ExtractWallpaperPath(byte[] bytes, bool logOnFail)
 	{
 		if (bytes == null || bytes.Length == 0)
 		{
 			return null;
 		}
-		string p = TryExtractFromText(Encoding.UTF8.GetString(bytes));
+		string utf8 = Encoding.UTF8.GetString(bytes);
+		string p = TryExtractFromText(utf8);
 		if (!string.IsNullOrEmpty(p))
 		{
 			return p;
 		}
 		try
 		{
-			return TryExtractFromText(Encoding.Default.GetString(bytes));
+			string ansi = Encoding.Default.GetString(bytes);
+			p = TryExtractFromText(ansi);
+			if (!string.IsNullOrEmpty(p))
+			{
+				return p;
+			}
 		}
 		catch
 		{
-			return null;
 		}
+		if (logOnFail)
+		{
+			string clean = StripAnsi(utf8).Trim();
+			if (clean.Length > 0)
+			{
+				if (clean.Length > 160)
+				{
+					clean = clean.Substring(0, 160) + "...";
+				}
+				LogOnce(ref _loggedUnparsed, "WE getWallpaper 返回未识别输出：" + clean.Replace("\r", " ").Replace("\n", " "));
+			}
+		}
+		return null;
+	}
+
+	private static string StripAnsi(string text)
+	{
+		string clean = AnsiOscRe.Replace(text, "");
+		clean = AnsiCsiRe.Replace(clean, "");
+		clean = AnsiSingleRe.Replace(clean, "");
+		return clean.Replace('\0', '\n');
 	}
 
 	private static string TryExtractFromText(string text)
@@ -321,11 +386,7 @@ internal static class WeLiveQuery
 		{
 			return null;
 		}
-		string clean = AnsiOscRe.Replace(text, "");
-		clean = AnsiCsiRe.Replace(clean, "");
-		clean = AnsiSingleRe.Replace(clean, "");
-		clean = clean.Replace('\0', '\n');
-
+		string clean = StripAnsi(text);
 		string[] lines = clean.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
 		for (int i = lines.Length - 1; i >= 0; i--)
 		{
@@ -334,24 +395,47 @@ internal static class WeLiveQuery
 			{
 				continue;
 			}
-			// Must look like a Windows path (e.g. C:\... or E:/... or \\server\...)
-			bool looksWinPath = (line.Length >= 3 && char.IsLetter(line[0]) && line[1] == ':' && (line[2] == '\\' || line[2] == '/'))
-				|| line.StartsWith("\\\\", StringComparison.Ordinal);
-			if (!looksWinPath)
+			string hit = TryValidateCandidatePath(line);
+			if (!string.IsNullOrEmpty(hit))
 			{
-				continue;
+				return hit;
 			}
-			try
+			// Fallback: extract embedded drive path if line has leading console text
+			MatchCollection mc = DrivePathRe.Matches(line);
+			for (int j = mc.Count - 1; j >= 0; j--)
 			{
-				string norm = Path.GetFullPath(line.Replace('/', Path.DirectorySeparatorChar));
-				if (File.Exists(norm) || Directory.Exists(norm))
+				hit = TryValidateCandidatePath(mc[j].Value.Trim().Trim('"').Trim());
+				if (!string.IsNullOrEmpty(hit))
 				{
-					return norm;
+					return hit;
 				}
 			}
-			catch
+		}
+		return null;
+	}
+
+	private static string TryValidateCandidatePath(string candidate)
+	{
+		if (string.IsNullOrWhiteSpace(candidate) || candidate.Length < 4)
+		{
+			return null;
+		}
+		bool looksWinPath = (candidate.Length >= 3 && char.IsLetter(candidate[0]) && candidate[1] == ':' && (candidate[2] == '\\' || candidate[2] == '/'))
+			|| candidate.StartsWith("\\\\", StringComparison.Ordinal);
+		if (!looksWinPath)
+		{
+			return null;
+		}
+		try
+		{
+			string norm = Path.GetFullPath(candidate.Replace('/', Path.DirectorySeparatorChar));
+			if (File.Exists(norm) || Directory.Exists(norm))
 			{
+				return norm;
 			}
+		}
+		catch
+		{
 		}
 		return null;
 	}
@@ -395,7 +479,6 @@ internal static class WeLiveQuery
 
 	private const int PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016;
 	private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
-	private const uint CREATE_NO_WINDOW = 0x08000000;
 	private const int STARTF_USESHOWWINDOW = 0x00000001;
 	private const int STARTF_FORCEOFFFEEDBACK = 0x00000080;
 	private const short SW_HIDE = 0;

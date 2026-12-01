@@ -143,6 +143,7 @@ public sealed class BgVideoService : IDisposable
 	private int _captureTargetVersion;
 	private long _lastLivePollMs;
 	private int _livePollBusy;
+	private int _livePollMisses;
 	private int _refreshingFlag;
 	private int _refreshQueuedFlag;
 
@@ -152,6 +153,7 @@ public sealed class BgVideoService : IDisposable
 	public BgVideoService(Engine engine)
 	{
 		_engine = engine;
+		WeLiveQuery.Log = msg => _engine.Log.Log(msg);
 	}
 
 	public bool IsRunning => _running;
@@ -575,7 +577,9 @@ public sealed class BgVideoService : IDisposable
 		}
 		long nowMs = UtcNowMs();
 		long lastMs = Interlocked.Read(ref _lastLivePollMs);
-		if (!force && nowMs - lastMs < 3000)
+		int misses = Volatile.Read(ref _livePollMisses);
+		long intervalMs = misses >= 2 ? 15000 : 4000;
+		if (!force && nowMs - lastMs < intervalMs)
 		{
 			return;
 		}
@@ -606,8 +610,10 @@ public sealed class BgVideoService : IDisposable
 				string livePath = WeLiveQuery.QueryWallpaperPath(weExe, queryKey, monIdx);
 				if (string.IsNullOrEmpty(livePath) || string.IsNullOrEmpty(queryKey))
 				{
+					Interlocked.Increment(ref _livePollMisses);
 					return;
 				}
+				Interlocked.Exchange(ref _livePollMisses, 0);
 				string prevLive = CurrentWallpaper.GetLiveOverride(queryKey, cfgMtime);
 				CurrentWallpaper.SetLiveOverride(queryKey, livePath, cfgMtime);
 

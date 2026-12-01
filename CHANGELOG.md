@@ -2,6 +2,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.14.4] - 2026-12-01
+
+### 修复
+- 修复 `v1.14.3` 在调用 `WeLiveQuery` 查询 Wallpaper Engine 实时壁纸时，因同时传递 `CREATE_NO_WINDOW` 与 `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` 导致 Windows 忽略无头 ConPTY、额外拉起非无头 `conhost.exe` 造成每 2–3 秒闪现黑窗，且 ConPTY 管道读取恒为空字节（无法识别 WE 播放列表新壁纸）的问题。
+- 优化 `WeLiveQuery` 查询策略：记住有效的查询模式与显示器参数（`-location` / `-monitor`）、增加路径正则兜底提取与失败退避（连续未取到时退避至 15 秒），并在日志中一次性记录查询就绪或未识别输出，避免频繁无意义轮询。
+
 ## [1.14.3] - 2026-12-01
 
 ### 新增与修复
