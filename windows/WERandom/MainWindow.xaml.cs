@@ -66,6 +66,12 @@ public partial class MainWindow : FluentWindow
 
 	private int _page;
 
+	private bool _closing;
+
+	private bool _readyToClose;
+
+	public bool IsClosing => _closing;
+
 	public MainWindow(Engine engine, TrayApp app)
 	{
 		_engine = engine;
@@ -108,21 +114,61 @@ public partial class MainWindow : FluentWindow
 		_app.BgVideo.StateChanged += onBgState;
 		_app.BgVideo.SettingsChanged += onBgSettings;
 		// 创意工坊时间线：离开窗口时记下“上次看到这里”
-		Deactivated += delegate { _workshop?.WindowLeft(); };
-		StateChanged += delegate
+		Deactivated += delegate
 		{
-			if (WindowState == WindowState.Minimized)
+			if (!_closing)
 			{
 				_workshop?.WindowLeft();
 			}
 		};
-		Closing += delegate { _workshop?.WindowLeft(); };
+		StateChanged += delegate
+		{
+			if (_closing)
+			{
+				return;
+			}
+			if (WindowState == WindowState.Minimized)
+			{
+				_workshop?.WindowLeft();
+			}
+			else if (_page == 5)
+			{
+				_workshop?.SyncHost();
+			}
+		};
+		Closing += OnWindowClosing;
 		_refresh = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
 		_refresh.Tick += delegate { UpdateStatus(); };
 		_refresh.Start();
 		Closed += delegate
 		{
 			_refresh.Stop();
+			_tintSave.Stop();
+			if (_watching)
+			{
+				try
+				{
+					SystemThemeWatcher.UnWatch(this);
+				}
+				catch
+				{
+				}
+				_watching = false;
+			}
+			if (_workshop != null)
+			{
+				try
+				{
+					PageWorkshop.Child = null;
+					_workshop.Shutdown();
+				}
+				catch
+				{
+				}
+				_workshop = null;
+			}
+			ClearAnimatedGifs(NowPanel);
+			ClearAnimatedGifs(SideThumbs);
 			_app.Switched -= onSwitched;
 			_app.Portrait.StateChanged -= onPortrait;
 			_app.UpdateStateChanged -= onUpdate;
@@ -131,6 +177,18 @@ public partial class MainWindow : FluentWindow
 		};
 		Loaded += delegate
 		{
+			if (_pendingWatch && !_watching && !_closing)
+			{
+				_pendingWatch = false;
+				try
+				{
+					SystemThemeWatcher.Watch(this, WindowBackdropType, updateAccents: true);
+					_watching = true;
+				}
+				catch
+				{
+				}
+			}
 			UpdateStatus();
 			UpdateDevices();
 			UpdateVersion();
@@ -186,7 +244,9 @@ public partial class MainWindow : FluentWindow
 		Footer.Visibility = workshop ? Visibility.Collapsed : Visibility.Visible;
 		if (workshop)
 		{
-			EnsureWorkshop().Start();
+			WorkshopView wv = EnsureWorkshop();
+			wv.Start();
+			wv.SyncHost();
 		}
 		if (idx == 1)
 		{
@@ -216,6 +276,101 @@ public partial class MainWindow : FluentWindow
 
 	private bool _watching;
 
+	private bool _pendingWatch;
+
+	private void OnWindowClosing(object sender, System.ComponentModel.CancelEventArgs e)
+	{
+		if (_readyToClose)
+		{
+			return;
+		}
+		if (_closing)
+		{
+			e.Cancel = true;
+			return;
+		}
+		_closing = true;
+		_refresh.Stop();
+		if (_workshop == null)
+		{
+			_readyToClose = true;
+			return;
+		}
+		// 不能在 WM_CLOSE 同步回调里直接让 DestroyWindow 销毁仍挂载的 WebView2 HwndHost，
+		// 否则容易与 Chromium COM STA 消息泵死锁导致主窗口无响应。
+		// 先退出 WM_CLOSE 栈帧，再短暂等待页面落盘、安全卸载并释放 WebView2，最后真正关闭窗口。
+		e.Cancel = true;
+		IsEnabled = false;
+		WorkshopView wv = _workshop;
+		Dispatcher.BeginInvoke((Action)(async () =>
+		{
+			try
+			{
+				await wv.FlushBeforeCloseAsync(250);
+			}
+			catch
+			{
+			}
+			try
+			{
+				PageWorkshop.Child = null;
+				wv.Shutdown();
+			}
+			catch
+			{
+			}
+			finally
+			{
+				if (_workshop == wv)
+				{
+					_workshop = null;
+				}
+			}
+			try
+			{
+				await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Background);
+			}
+			catch
+			{
+			}
+			_readyToClose = true;
+			try
+			{
+				Close();
+			}
+			catch
+			{
+			}
+		}), DispatcherPriority.Normal);
+	}
+
+	/// <summary>托盘菜单点击「退出」或自动更新退出前，立即卸载 WebView2 并关闭主窗口。</summary>
+	public void ForceShutdownForExit()
+	{
+		_closing = true;
+		_readyToClose = true;
+		_refresh.Stop();
+		if (_workshop != null)
+		{
+			try
+			{
+				PageWorkshop.Child = null;
+				_workshop.Shutdown();
+			}
+			catch
+			{
+			}
+			_workshop = null;
+		}
+		try
+		{
+			Close();
+		}
+		catch
+		{
+		}
+	}
+
 	private void Appearance_Changed(object sender, SelectionChangedEventArgs e)
 	{
 		if (!_appearanceReady)
@@ -242,9 +397,16 @@ public partial class MainWindow : FluentWindow
 		WindowBackdropType backdrop = cfg.Backdrop == "acrylic" ? WindowBackdropType.Acrylic : (cfg.Backdrop == "none" ? WindowBackdropType.None : WindowBackdropType.Mica);
 		if (_watching)
 		{
-			SystemThemeWatcher.UnWatch(this);
+			try
+			{
+				SystemThemeWatcher.UnWatch(this);
+			}
+			catch
+			{
+			}
 			_watching = false;
 		}
+		_pendingWatch = false;
 		if (cfg.Theme == "light" || cfg.Theme == "dark")
 		{
 			ApplicationThemeManager.Apply(cfg.Theme == "dark" ? ApplicationTheme.Dark : ApplicationTheme.Light, backdrop, updateAccent: true);
@@ -252,8 +414,15 @@ public partial class MainWindow : FluentWindow
 		else
 		{
 			ApplicationThemeManager.ApplySystemTheme(updateAccent: true);
-			SystemThemeWatcher.Watch(this, backdrop, updateAccents: true);
-			_watching = true;
+			if (IsLoaded)
+			{
+				SystemThemeWatcher.Watch(this, backdrop, updateAccents: true);
+				_watching = true;
+			}
+			else
+			{
+				_pendingWatch = true;
+			}
 		}
 		WindowBackdropType = backdrop;
 		UpdateTint();
@@ -689,8 +858,37 @@ public partial class MainWindow : FluentWindow
 		return border;
 	}
 
+	private static void ClearAnimatedGifs(DependencyObject root)
+	{
+		if (root == null)
+		{
+			return;
+		}
+		int count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+		for (int i = 0; i < count; i++)
+		{
+			DependencyObject child = System.Windows.Media.VisualTreeHelper.GetChild(root, i);
+			if (child is System.Windows.Controls.Image img)
+			{
+				try
+				{
+					XamlAnimatedGif.AnimationBehavior.SetSourceStream(img, null);
+				}
+				catch
+				{
+				}
+			}
+			else
+			{
+				ClearAnimatedGifs(child);
+			}
+		}
+	}
+
 	private void ShowNow(List<NowEntry> entries)
 	{
+		ClearAnimatedGifs(NowPanel);
+		ClearAnimatedGifs(SideThumbs);
 		NowPanel.Children.Clear();
 		SideThumbs.Children.Clear();
 		if (entries.Count == 0)
@@ -828,6 +1026,10 @@ public partial class MainWindow : FluentWindow
 			Width = r.Width;
 			Height = r.Height;
 			WindowState = _stateBeforeCompact;
+		}
+		if (_page == 5)
+		{
+			_workshop?.SyncHost();
 		}
 	}
 

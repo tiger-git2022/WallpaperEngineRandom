@@ -2,6 +2,13 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.14.7] - 2026-12-05
+
+### 修复
+- 修复关闭主界面时偶发整个窗口卡死无响应（右侧「创意工坊」变透明空白）的问题：将 `MainWindow` 关闭流程改为先退出 `WM_CLOSE` 同步回调，限时等待工坊页状态落盘后显式解绑事件、移出视觉树并 `Dispose()` WebView2（主视图与订阅账号隐藏视图），避免 `DestroyWindow` 期间与 Chromium COM STA 消息泵死锁，同时根除关闭窗口后 `msedgewebview2` 渲染进程长期残留与后台重复拉取订阅列表的泄漏问题。
+- 修复点击/双击托盘图标重新打开主界面时偶发 `VisualTarget 的根 Visual 不能具有父级` 异常：移除与左键单击重复的 `DoubleClick` 绑定，在 `ShowMainWindow` 增加重入锁与关闭中窗口判断，延后 `SystemThemeWatcher.Watch` 至窗口 `Loaded` 后注册并在 `Closed` 中反注册 `UnWatch`，同时清理缩略图 `XamlAnimatedGif` 流。
+- 优化「创意工坊」稳定性：监听 `CoreWebView2.ProcessFailed` 与加载失败状态（渲染进程异常时自动重载提示），在切页、窗口还原及切换「小窗对比」后主动调用 `UpdateWindowPos()` 防止原生子窗口掉绘，并将查重封面 `dupe/` 文件读取改为 `GetDeferral()` 异步读盘，避免卡顿 UI 线程。
+
 ## [1.14.6] - 2026-12-04
 
 ### 修复

@@ -34,13 +34,25 @@ public sealed class WorkshopView : Grid
 
 	private readonly Engine _engine;
 
-	private readonly WebView2 _web;
+	private WebView2 _web;
 
 	private readonly System.Windows.Controls.TextBlock _message;
 
 	private bool _started;
 
 	private bool _ready;
+
+	private bool _disposing;
+
+	private bool _disposed;
+
+	private Func<Task> _steamRenew;
+
+	private Func<Task> _subRenew;
+
+	private TaskCompletionSource<bool> _closeSaveTcs;
+
+	private Window _loginWin;
 
 	private readonly Queue<string> _outbox = new Queue<string>();
 
@@ -86,7 +98,7 @@ public sealed class WorkshopView : Grid
 	/// <summary>第一次切到这个页面时才初始化 WebView2（避免每次打开主界面都启动浏览器进程）。</summary>
 	public async void Start()
 	{
-		if (_started)
+		if (_started || _disposing)
 		{
 			return;
 		}
@@ -95,7 +107,15 @@ public sealed class WorkshopView : Grid
 		{
 			SteamWorkshop steam = Steam(_engine);
 			CoreWebView2Environment env = await steam.GetEnvironmentAsync();
+			if (_disposing || _web == null)
+			{
+				return;
+			}
 			await _web.EnsureCoreWebView2Async(env);
+			if (_disposing || _web == null || _web.CoreWebView2 == null)
+			{
+				return;
+			}
 			CoreWebView2 core = _web.CoreWebView2;
 			core.Settings.IsStatusBarEnabled = false;
 			core.Settings.AreDefaultContextMenusEnabled = true;
@@ -105,57 +125,305 @@ public sealed class WorkshopView : Grid
 			core.AddWebResourceRequestedFilter(Host + "*", CoreWebView2WebResourceContext.All);
 			core.WebResourceRequested += OnResource;
 			core.WebMessageReceived += OnMessage;
-			core.NewWindowRequested += (s, e) =>
-			{
-				e.Handled = true;
-				OpenExternal(e.Uri);
-			};
-			core.NavigationStarting += (s, e) =>
-			{
-				// 页面里点到的外部链接用默认浏览器打开，WebView 只显示自己的页面
-				if (!e.Uri.StartsWith(Host, StringComparison.OrdinalIgnoreCase))
-				{
-					e.Cancel = true;
-					OpenExternal(e.Uri);
-				}
-			};
-			core.NavigationCompleted += (s, e) =>
-			{
-				_web.Visibility = Visibility.Visible;
-				_message.Visibility = Visibility.Collapsed;
-			};
+			core.NewWindowRequested += OnNewWindowRequested;
+			core.NavigationStarting += OnNavigationStarting;
+			core.NavigationCompleted += OnNavigationCompleted;
+			core.ProcessFailed += OnProcessFailed;
 			steam.AuthChanged += OnAuthChanged;
-			Unloaded += delegate { steam.AuthChanged -= OnAuthChanged; };
-			steam.Renew = () => RenewLoginAsync(steam, false);
+			_steamRenew = () => RenewLoginAsync(steam, false);
+			steam.Renew = _steamRenew;
 			await steam.SyncCookiesAsync(core);
+			if (_disposing || _web == null || _web.CoreWebView2 == null)
+			{
+				return;
+			}
 			await StartSubAsync(env);
-			core.Navigate(Host + "workshop.html?theme=" + (Dark() ? "dark" : "light") + "&accent=" + Uri.EscapeDataString(AccentHex()));
+			if (_disposing || _web == null || _web.CoreWebView2 == null)
+			{
+				return;
+			}
+			NavigateHome(core);
 		}
 		catch (Exception ex)
 		{
+			if (_disposing)
+			{
+				return;
+			}
 			_engine.Log.Log("创意工坊页面初始化失败：" + ex);
 			_message.Text = "创意工坊页面打不开：" + ex.Message + "\n\n需要 Microsoft Edge WebView2 运行时（Windows 11 自带；Windows 10 可到微软官网下载安装）。";
+			_message.Visibility = Visibility.Visible;
+		}
+	}
+
+	private void NavigateHome(CoreWebView2 core)
+	{
+		_ready = false;
+		core.Navigate(Host + "workshop.html?theme=" + (Dark() ? "dark" : "light") + "&accent=" + Uri.EscapeDataString(AccentHex()));
+	}
+
+	private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+	{
+		e.Handled = true;
+		OpenExternal(e.Uri);
+	}
+
+	private void OnNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
+	{
+		// 页面里点到的外部链接用默认浏览器打开，WebView 只显示自己的页面
+		if (!e.Uri.StartsWith(Host, StringComparison.OrdinalIgnoreCase))
+		{
+			e.Cancel = true;
+			OpenExternal(e.Uri);
+		}
+	}
+
+	private void OnNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+	{
+		if (_disposing || _web == null)
+		{
+			return;
+		}
+		if (e.IsSuccess)
+		{
+			_web.Visibility = Visibility.Visible;
+			_message.Visibility = Visibility.Collapsed;
+			SyncHost();
+		}
+		else
+		{
+			_engine.Log.Log("创意工坊页面加载失败：" + e.WebErrorStatus);
+			_web.Visibility = Visibility.Hidden;
+			_message.Text = "创意工坊页面加载失败（" + e.WebErrorStatus + "），请切换页面或重新打开主界面重试。";
+			_message.Visibility = Visibility.Visible;
+		}
+	}
+
+	private void OnProcessFailed(object sender, CoreWebView2ProcessFailedEventArgs e)
+	{
+		if (_disposing)
+		{
+			return;
+		}
+		_engine.Log.Log("创意工坊 WebView2 进程异常：" + e.ProcessFailedKind + " / " + e.Reason);
+		Dispatcher.BeginInvoke((Action)delegate
+		{
+			if (_disposing || _web == null)
+			{
+				return;
+			}
+			if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited
+				|| e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+			{
+				_message.Text = "创意工坊页面渲染进程异常，正在重新加载…";
+				_message.Visibility = Visibility.Visible;
+				_web.Visibility = Visibility.Hidden;
+				try
+				{
+					if (_web.CoreWebView2 != null)
+					{
+						NavigateHome(_web.CoreWebView2);
+						return;
+					}
+				}
+				catch
+				{
+				}
+			}
+			_web.Visibility = Visibility.Hidden;
+			_message.Text = "创意工坊浏览器进程异常退出（" + e.ProcessFailedKind + "），请关闭并重新打开主界面。";
+			_message.Visibility = Visibility.Visible;
+		});
+	}
+
+	/// <summary>切回创意工坊页、窗口还原或切换小窗后，强制同步 WebView2 原生子窗口位置与可见性，避免 HwndHost 掉绘空白。</summary>
+	public void SyncHost()
+	{
+		if (_disposing || _web == null)
+		{
+			return;
+		}
+		Dispatcher.BeginInvoke((Action)delegate
+		{
+			if (_disposing || _web == null || !IsVisible || _web.Visibility != Visibility.Visible)
+			{
+				return;
+			}
+			try
+			{
+				_web.UpdateWindowPos();
+			}
+			catch
+			{
+			}
+		}, System.Windows.Threading.DispatcherPriority.Loaded);
+	}
+
+	/// <summary>窗口关闭前短暂等待页面落盘状态（最多 timeoutMs 毫秒，避免渲染进程异常时拖死关闭）。</summary>
+	public async Task FlushBeforeCloseAsync(int timeoutMs = 250)
+	{
+		if (_disposing || !_ready || _web?.CoreWebView2 == null)
+		{
+			return;
+		}
+		var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		_closeSaveTcs = tcs;
+		try
+		{
+			WindowLeft();
+			await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs));
+		}
+		catch
+		{
+		}
+		finally
+		{
+			if (_closeSaveTcs == tcs)
+			{
+				_closeSaveTcs = null;
+			}
+		}
+	}
+
+	/// <summary>在窗口真正 DestroyWindow 前安全解绑回调、移出视觉树并释放所有 WebView2，防止关闭死锁与渲染进程泄漏。</summary>
+	public void Shutdown()
+	{
+		if (_disposed)
+		{
+			return;
+		}
+		_disposing = true;
+		_disposed = true;
+		_ready = false;
+		_closeSaveTcs?.TrySetResult(false);
+		_closeSaveTcs = null;
+		ApplicationThemeManager.Changed -= OnThemeChanged;
+		if (_steam != null)
+		{
+			_steam.AuthChanged -= OnAuthChanged;
+			if (_steamRenew != null && _steam.Renew == _steamRenew)
+			{
+				_steam.Renew = null;
+			}
+		}
+		if (_sub != null)
+		{
+			_sub.AuthChanged -= OnAuthChanged;
+			if (_subRenew != null && _sub.Renew == _subRenew)
+			{
+				_sub.Renew = null;
+			}
+		}
+		Window loginWin = _loginWin;
+		_loginWin = null;
+		if (loginWin != null)
+		{
+			try
+			{
+				loginWin.Close();
+			}
+			catch
+			{
+			}
+		}
+		WebView2 subWeb = _subWeb;
+		_subWeb = null;
+		if (subWeb != null)
+		{
+			try
+			{
+				Children.Remove(subWeb);
+			}
+			catch
+			{
+			}
+			try
+			{
+				subWeb.Dispose();
+			}
+			catch
+			{
+			}
+		}
+		WebView2 web = _web;
+		_web = null;
+		if (web != null)
+		{
+			try
+			{
+				CoreWebView2 core = web.CoreWebView2;
+				if (core != null)
+				{
+					core.WebResourceRequested -= OnResource;
+					core.WebMessageReceived -= OnMessage;
+					core.NewWindowRequested -= OnNewWindowRequested;
+					core.NavigationStarting -= OnNavigationStarting;
+					core.NavigationCompleted -= OnNavigationCompleted;
+					core.ProcessFailed -= OnProcessFailed;
+				}
+			}
+			catch
+			{
+			}
+			try
+			{
+				Children.Remove(web);
+			}
+			catch
+			{
+			}
+			try
+			{
+				web.Dispose();
+			}
+			catch
+			{
+			}
 		}
 	}
 
 	/// <summary>订阅账号的看不见的 WebView2；失败时不影响页面，只是不能用订阅账号。</summary>
 	private async Task StartSubAsync(CoreWebView2Environment env)
 	{
+		if (_disposing)
+		{
+			return;
+		}
+		WebView2 subWeb = null;
 		try
 		{
-			_subWeb = new WebView2 { Visibility = Visibility.Hidden, Width = 1, Height = 1, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
-			Children.Add(_subWeb);
-			await _subWeb.EnsureCoreWebView2Async(env, SubOptions(env));
+			subWeb = new WebView2 { Visibility = Visibility.Hidden, Width = 1, Height = 1, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+			_subWeb = subWeb;
+			Children.Add(subWeb);
+			await subWeb.EnsureCoreWebView2Async(env, SubOptions(env));
+			if (_disposing || _subWeb != subWeb || subWeb.CoreWebView2 == null)
+			{
+				try { Children.Remove(subWeb); } catch { }
+				try { subWeb.Dispose(); } catch { }
+				return;
+			}
 			SteamWorkshop sub = Sub(_engine);
 			sub.AuthChanged += OnAuthChanged;
-			Unloaded += delegate { sub.AuthChanged -= OnAuthChanged; };
-			sub.Renew = () => RenewLoginAsync(sub, true);
-			await sub.SyncCookiesAsync(_subWeb.CoreWebView2);
+			_subRenew = () => RenewLoginAsync(sub, true);
+			sub.Renew = _subRenew;
+			await sub.SyncCookiesAsync(subWeb.CoreWebView2);
 		}
 		catch (Exception ex)
 		{
+			if (_disposing)
+			{
+				return;
+			}
 			_engine.Log.Log("创意工坊：订阅账号初始化失败：" + ex.Message);
-			_subWeb = null;
+			if (subWeb != null)
+			{
+				try { Children.Remove(subWeb); } catch { }
+				try { subWeb.Dispose(); } catch { }
+			}
+			if (_subWeb == subWeb)
+			{
+				_subWeb = null;
+			}
 		}
 	}
 
@@ -176,7 +444,15 @@ public sealed class WorkshopView : Grid
 	{
 		// 可能是在页面消息的回调里被调用的，WebView2 不允许在那里创建新的 WebView，先离开回调
 		await Task.Yield();
+		if (_disposing)
+		{
+			return;
+		}
 		CoreWebView2Environment env = await steam.GetEnvironmentAsync();
+		if (_disposing)
+		{
+			return;
+		}
 		var web = new WebView2 { Visibility = Visibility.Hidden, Width = 1, Height = 1, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
 		Children.Add(web);
 		try
@@ -188,6 +464,10 @@ public sealed class WorkshopView : Grid
 			else
 			{
 				await web.EnsureCoreWebView2Async(env);
+			}
+			if (_disposing || web.CoreWebView2 == null)
+			{
+				return;
 			}
 			CoreWebView2 core = web.CoreWebView2;
 			core.NewWindowRequested += (s, e) => e.Handled = true;
@@ -202,12 +482,15 @@ public sealed class WorkshopView : Grid
 			};
 			core.Navigate(SteamWorkshop.Community + "/my/");
 			await Task.WhenAny(back.Task, Task.Delay(TimeSpan.FromSeconds(25)));
-			await steam.SyncCookiesAsync(core);
+			if (!_disposing && web.CoreWebView2 != null)
+			{
+				await steam.SyncCookiesAsync(core);
+			}
 		}
 		finally
 		{
-			Children.Remove(web);
-			web.Dispose();
+			try { Children.Remove(web); } catch { }
+			try { web.Dispose(); } catch { }
 		}
 	}
 
@@ -231,21 +514,38 @@ public sealed class WorkshopView : Grid
 
 	private void OnThemeChanged(ApplicationTheme theme, System.Windows.Media.Color accent)
 	{
+		if (_disposing)
+		{
+			return;
+		}
 		Dispatcher.BeginInvoke((Action)delegate
 		{
-			Post("{\"event\":\"theme\",\"theme\":\"" + (Dark() ? "dark" : "light") + "\",\"accent\":\"" + AccentHex() + "\"}");
+			if (!_disposing)
+			{
+				Post("{\"event\":\"theme\",\"theme\":\"" + (Dark() ? "dark" : "light") + "\",\"accent\":\"" + AccentHex() + "\"}");
+			}
 		});
 	}
 
 	private void OnAuthChanged()
 	{
-		Dispatcher.BeginInvoke((Action)delegate { Post("{\"event\":\"auth\"}"); });
+		if (_disposing)
+		{
+			return;
+		}
+		Dispatcher.BeginInvoke((Action)delegate
+		{
+			if (!_disposing)
+			{
+				Post("{\"event\":\"auth\"}");
+			}
+		});
 	}
 
 	/// <summary>在工坊页里打开某个壁纸的详情（概览页的“创意工坊页面”按钮用）。</summary>
 	public void ShowItem(string id)
 	{
-		if (Regex.IsMatch(id ?? "", "^\\d+$"))
+		if (!_disposing && Regex.IsMatch(id ?? "", "^\\d+$"))
 		{
 			Post("{\"event\":\"showItem\",\"id\":\"" + id + "\"}");
 		}
@@ -254,7 +554,7 @@ public sealed class WorkshopView : Grid
 	/// <summary>主窗口失去焦点、最小化或关闭：页面把当前阅读进度记成时间线的“上次看到这里”分割线。</summary>
 	public void WindowLeft()
 	{
-		if (_ready && _web.CoreWebView2 != null)
+		if (!_disposing && _ready && _web?.CoreWebView2 != null)
 		{
 			Post("{\"event\":\"left\"}");
 		}
@@ -262,7 +562,11 @@ public sealed class WorkshopView : Grid
 
 	private void Post(string json)
 	{
-		if (!_ready || _web.CoreWebView2 == null)
+		if (_disposing)
+		{
+			return;
+		}
+		if (!_ready || _web?.CoreWebView2 == null)
 		{
 			_outbox.Enqueue(json);
 			return;
@@ -276,46 +580,81 @@ public sealed class WorkshopView : Grid
 		}
 	}
 
-	private void OnResource(object sender, CoreWebView2WebResourceRequestedEventArgs e)
+	private async void OnResource(object sender, CoreWebView2WebResourceRequestedEventArgs e)
 	{
+		if (_disposing || _web?.CoreWebView2 == null)
+		{
+			return;
+		}
 		string path = new Uri(e.Request.Uri).AbsolutePath.TrimStart('/');
 		CoreWebView2Environment env0 = _web.CoreWebView2.Environment;
 		if (path.StartsWith("dupe/", StringComparison.Ordinal))
 		{
-			// 查重页的封面：本机创意工坊目录里的，或者从 Steam 下载到 dupes\previews 的
+			// 查重页的封面：本机创意工坊目录里的，或者从 Steam 下载到 dupes\previews 的；异步读盘，避免卡顿 UI 线程
 			string file;
 			lock (DupeImages)
 			{
 				DupeImages.TryGetValue(path.Substring(5), out file);
 			}
+			CoreWebView2Deferral deferral = e.GetDeferral();
 			try
 			{
-				if (file != null && File.Exists(file))
+				if (file != null)
 				{
-					string ext = Path.GetExtension(file).ToLowerInvariant();
-					string type = ext == ".gif" ? "image/gif" : ext == ".png" ? "image/png" : "image/jpeg";
-					e.Response = env0.CreateWebResourceResponse(new MemoryStream(File.ReadAllBytes(file)), 200, "OK", "Content-Type: " + type + "\r\nCache-Control: max-age=3600");
-					return;
+					byte[] bytes = await Task.Run(() => File.Exists(file) ? File.ReadAllBytes(file) : null);
+					if (!_disposing && bytes != null)
+					{
+						string ext = Path.GetExtension(file).ToLowerInvariant();
+						string type = ext == ".gif" ? "image/gif" : ext == ".png" ? "image/png" : "image/jpeg";
+						e.Response = env0.CreateWebResourceResponse(new MemoryStream(bytes), 200, "OK", "Content-Type: " + type + "\r\nCache-Control: max-age=3600");
+						return;
+					}
+				}
+				if (!_disposing)
+				{
+					e.Response = env0.CreateWebResourceResponse(null, 404, "Not Found", "");
 				}
 			}
 			catch
 			{
+				if (!_disposing)
+				{
+					try
+					{
+						e.Response = env0.CreateWebResourceResponse(null, 404, "Not Found", "");
+					}
+					catch
+					{
+					}
+				}
 			}
-			e.Response = env0.CreateWebResourceResponse(null, 404, "Not Found", "");
+			finally
+			{
+				try
+				{
+					deferral.Complete();
+				}
+				catch
+				{
+				}
+			}
 			return;
 		}
 		string name = path == "workshop.html" ? "WERandom.workshop.html" : null;
 		Stream s = name == null ? null : typeof(WorkshopView).Assembly.GetManifestResourceStream(name);
-		CoreWebView2Environment env = _web.CoreWebView2.Environment;
 		e.Response = s == null
-			? env.CreateWebResourceResponse(null, 404, "Not Found", "")
-			: env.CreateWebResourceResponse(s, 200, "OK", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store");
+			? env0.CreateWebResourceResponse(null, 404, "Not Found", "")
+			: env0.CreateWebResourceResponse(s, 200, "OK", "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store");
 	}
 
 	// ---- bridge ----
 
 	private async void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
 	{
+		if (_disposing)
+		{
+			return;
+		}
 		JObj msg;
 		try
 		{
@@ -334,7 +673,7 @@ public sealed class WorkshopView : Grid
 		if (msg.Str("method") == "ready")
 		{
 			_ready = true;
-			while (_outbox.Count > 0)
+			while (_outbox.Count > 0 && !_disposing)
 			{
 				Post(_outbox.Dequeue());
 			}
@@ -356,9 +695,13 @@ public sealed class WorkshopView : Grid
 			int status = ex is SteamException se ? se.Status : 0;
 			reply = "{\"id\":" + Json.Write(id) + ",\"ok\":false,\"status\":" + status + ",\"error\":" + Json.Write(ex.Message) + "}";
 		}
+		if (_disposing)
+		{
+			return;
+		}
 		try
 		{
-			_web.CoreWebView2?.PostWebMessageAsJson(reply);
+			_web?.CoreWebView2?.PostWebMessageAsJson(reply);
 		}
 		catch
 		{
@@ -369,11 +712,14 @@ public sealed class WorkshopView : Grid
 	private async Task<string> Dispatch(string method, JObj args)
 	{
 		SteamWorkshop steam = Steam(_engine);
-		CoreWebView2 core = _web.CoreWebView2;
+		CoreWebView2 core = _web?.CoreWebView2;
 		switch (method)
 		{
 		case "status":
-			await steam.SyncCookiesAsync(core);
+			if (core != null)
+			{
+				await steam.SyncCookiesAsync(core);
+			}
 			if (_subWeb?.CoreWebView2 != null)
 			{
 				await Sub(_engine).SyncCookiesAsync(_subWeb.CoreWebView2);
@@ -381,16 +727,25 @@ public sealed class WorkshopView : Grid
 			return await StatusJson(steam);
 		case "login":
 			await ShowLoginAsync(steam, false);
-			await steam.SyncCookiesAsync(core);
+			if (!_disposing && _web?.CoreWebView2 != null)
+			{
+				await steam.SyncCookiesAsync(_web.CoreWebView2);
+			}
 			return await StatusJson(steam);
 		case "logout":
-			await steam.LogoutAsync(core);
+			if (core != null)
+			{
+				await steam.LogoutAsync(core);
+			}
 			return await StatusJson(steam);
 		case "subLogin":
 		{
 			CoreWebView2 subCore = SubCore;
 			await ShowLoginAsync(Sub(_engine), true);
-			await Sub(_engine).SyncCookiesAsync(subCore);
+			if (!_disposing && _subWeb?.CoreWebView2 != null)
+			{
+				await Sub(_engine).SyncCookiesAsync(_subWeb.CoreWebView2);
+			}
 			return await StatusJson(steam);
 		}
 		case "subLogout":
@@ -539,6 +894,7 @@ public sealed class WorkshopView : Grid
 			{
 				File.Move(tmp, StatePath);
 			}
+			_closeSaveTcs?.TrySetResult(true);
 			return "true";
 		}
 		case "unread":
@@ -630,7 +986,17 @@ public sealed class WorkshopView : Grid
 
 	private void DupeProgress(string text)
 	{
-		Dispatcher.BeginInvoke((Action)delegate { Post(Json.Write(new JObj { ["event"] = "dupeProgress", ["text"] = text }, pretty: false)); });
+		if (_disposing)
+		{
+			return;
+		}
+		Dispatcher.BeginInvoke((Action)delegate
+		{
+			if (!_disposing)
+			{
+				Post(Json.Write(new JObj { ["event"] = "dupeProgress", ["text"] = text }, pretty: false));
+			}
+		});
 	}
 
 	/// <summary>同一时间只扫一次；扫描中再调用就等那一次的结果。remote：只在平板 / 手机上的壁纸 id，封面从 Steam 下载。</summary>
@@ -983,7 +1349,15 @@ public sealed class WorkshopView : Grid
 		};
 		bool done = false;
 		var closed = new TaskCompletionSource<bool>();
-		win.Closed += delegate { closed.TrySetResult(true); };
+		_loginWin = win;
+		win.Closed += delegate
+		{
+			if (_loginWin == win)
+			{
+				_loginWin = null;
+			}
+			closed.TrySetResult(true);
+		};
 		// dark title bar in the dark theme, like the main window
 		win.SourceInitialized += delegate
 		{

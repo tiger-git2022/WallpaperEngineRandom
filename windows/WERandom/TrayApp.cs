@@ -175,10 +175,6 @@ public class TrayApp : ApplicationContext
 				trayApp.ShowTrayMenu();
 			}
 		};
-		_tray.DoubleClick += delegate
-		{
-			trayApp.ShowSettings();
-		};
 		_tray.MouseClick += delegate(object s, MouseEventArgs e)
 		{
 			if (e.Button == MouseButtons.Left)
@@ -567,6 +563,8 @@ public class TrayApp : ApplicationContext
 		ShowSettings(-1);
 	}
 
+	private bool _showingMain;
+
 	/// <summary>Opens the main window (WPF-UI); page -1 = overview, 0 = settings (the tray menu's numbering).</summary>
 	public void ShowSettings(int page)
 	{
@@ -576,36 +574,76 @@ public class TrayApp : ApplicationContext
 		}
 		catch (Exception ex)
 		{
-			_settings = null;
 			_engine.Log.Log("主界面打开失败：" + ex);
 		}
 	}
 
 	private void ShowMainWindow(int page)
 	{
-		WpfHost.EnsureApp(_engine.Cfg);
-		if (_settings == null)
+		if (_showingMain)
 		{
-			_settings = new MainWindow(_engine, this);
-			_closed = false;
-			_settings.Closed += delegate
+			return;
+		}
+		_showingMain = true;
+		try
+		{
+			WpfHost.EnsureApp(_engine.Cfg);
+			if (_settings != null && _settings.IsClosing)
 			{
-				_closed = true;
 				_settings = null;
-			};
-			System.Windows.Forms.Integration.ElementHost.EnableModelessKeyboardInterop(_settings);
-			_settings.Show();
-		}
-		else
-		{
-			if (_settings.WindowState == System.Windows.WindowState.Minimized)
-			{
-				_settings.WindowState = System.Windows.WindowState.Normal;
 			}
-			_settings.Show();
-			_settings.Activate();
+			if (_settings == null)
+			{
+				MainWindow win = new MainWindow(_engine, this);
+				_closed = false;
+				win.Closed += delegate
+				{
+					_closed = true;
+					if (_settings == win)
+					{
+						_settings = null;
+					}
+				};
+				System.Windows.Forms.Integration.ElementHost.EnableModelessKeyboardInterop(win);
+				_settings = win;
+				try
+				{
+					win.Show();
+				}
+				catch
+				{
+					if (_settings == win)
+					{
+						_settings = null;
+					}
+					try
+					{
+						win.ForceShutdownForExit();
+					}
+					catch
+					{
+					}
+					throw;
+				}
+			}
+			else
+			{
+				if (_settings.WindowState == System.Windows.WindowState.Minimized)
+				{
+					_settings.WindowState = System.Windows.WindowState.Normal;
+				}
+				if (!_settings.IsVisible)
+				{
+					_settings.Show();
+				}
+				_settings.Activate();
+			}
+			_settings.SelectPage(page < 0 ? 0 : page + 1);
 		}
-		_settings.SelectPage(page < 0 ? 0 : page + 1);
+		finally
+		{
+			_showingMain = false;
+		}
 	}
 
 	private bool _closed = true;
@@ -839,6 +877,13 @@ public class TrayApp : ApplicationContext
 	private void ExitApp()
 	{
 		_updateTimer?.Stop();
+		_trayMenu?.Close();
+		if (_settings != null)
+		{
+			MainWindow win = _settings;
+			_settings = null;
+			win.ForceShutdownForExit();
+		}
 		_bgVideo?.Stop();
 		_engine.Log.Log("程序退出");
 		_timer.Stop();
