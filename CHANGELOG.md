@@ -2,6 +2,11 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.14.5] - 2026-12-04
+
+### 修复
+- 修复创意工坊「时间线」与「浏览工坊」在重新登录后仍提示「Steam 登录已失效，请重新登录」的问题：Steam 下线了 `pointssummary/ajaxgetasyncconfig` 接口不再返回 `webapi_token`，改为直接从 WebView2 的 `steamLoginSecure` Cookie 提取内嵌 JWT 作为 `IPublishedFileService/QueryFiles` 的访问令牌，并在返回 401/403 时自动触发一次登录续期重试。
+
 ## [1.14.4] - 2026-12-01
 
 ### 修复
