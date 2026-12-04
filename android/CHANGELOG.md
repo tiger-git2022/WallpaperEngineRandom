@@ -7,7 +7,7 @@ Wallpaper Engine 壁纸、直接订阅（由电脑上的 Steam 下载）。版�
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 最上面一节标了日期、合并到 main 后自动发布；标「未发布」时只编译。
 
-## [0.4.14] - 未发布
+## [0.4.14] - 2026-12-04
 
 ### 修复
 - 壁纸动态和浏览工坊在重新登录后仍提示「需要重新登录 Steam」：Steam 下线了 `pointssummary/ajaxgetasyncconfig` 接口不再返回 `webapi_token`，改为直接从 `steamLoginSecure` Cookie 提取 JWT 作为访问令牌，并补上同账号重新登录后自动重试失败列表。
