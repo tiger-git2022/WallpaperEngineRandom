@@ -34,23 +34,67 @@ internal static class WeLiveQuery
 
 	public static bool IsWallpaperEngineRunning()
 	{
+		return HasActiveProcess("wallpaper64") || HasActiveProcess("wallpaper32");
+	}
+
+	private static bool HasActiveProcess(string name)
+	{
+		Process[] procs = null;
 		try
 		{
-			Process[] p64 = Process.GetProcessesByName("wallpaper64");
-			bool running = p64.Length > 0;
-			foreach (Process p in p64) { p.Dispose(); }
-			if (running)
+			procs = Process.GetProcessesByName(name);
+			foreach (Process p in procs)
 			{
-				return true;
+				if (IsProcessActive(p))
+				{
+					return true;
+				}
 			}
-			Process[] p32 = Process.GetProcessesByName("wallpaper32");
-			running = p32.Length > 0;
-			foreach (Process p in p32) { p.Dispose(); }
-			return running;
+			return false;
 		}
 		catch
 		{
 			return false;
+		}
+		finally
+		{
+			if (procs != null)
+			{
+				foreach (Process p in procs)
+				{
+					try { p.Dispose(); } catch { }
+				}
+			}
+		}
+	}
+
+	private static bool IsProcessActive(Process p)
+	{
+		try
+		{
+			if (p.HasExited)
+			{
+				return false;
+			}
+			ProcessThreadCollection threads = p.Threads;
+			if (threads.Count == 0)
+			{
+				return false;
+			}
+			foreach (ProcessThread t in threads)
+			{
+				if (t.ThreadState != System.Diagnostics.ThreadState.Wait || t.WaitReason != ThreadWaitReason.Suspended)
+				{
+					return true;
+				}
+			}
+			// Every thread is Suspended — treat as a stuck/zombie helper rather than an active WE instance.
+			return false;
+		}
+		catch
+		{
+			// Access denied (e.g. elevated WE) or transient error: conservatively treat as running.
+			return true;
 		}
 	}
 
@@ -184,6 +228,7 @@ internal static class WeLiveQuery
 			if (!p.WaitForExit(2000))
 			{
 				try { p.Kill(); } catch { }
+				try { p.WaitForExit(500); } catch { }
 				return null;
 			}
 			readDone.Wait(500);
@@ -203,8 +248,12 @@ internal static class WeLiveQuery
 		}
 		SafeFileHandle inRead = null, inWrite = null, outRead = null, outWrite = null;
 		IntPtr hPC = IntPtr.Zero;
+		IntPtr hJob = IntPtr.Zero;
 		IntPtr attrList = IntPtr.Zero;
 		bool attrListInitialized = false;
+		bool assignedToJob = false;
+		bool treeTerminated = false;
+		long launchFileTime = DateTime.UtcNow.ToFileTimeUtc();
 		PROCESS_INFORMATION pi = default;
 		try
 		{
@@ -244,6 +293,10 @@ internal static class WeLiveQuery
 				return null;
 			}
 
+			// Bind the entire cmd.exe -> wallpaper64.exe process tree to a kill-on-close Job Object
+			// so timeouts, abnormal exits, or host crashes can never leave orphaned wallpaper64.exe children behind.
+			hJob = CreateKillOnCloseJob();
+
 			var si = new STARTUPINFOEX();
 			si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
 			si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW | STARTF_FORCEOFFFEEDBACK;
@@ -256,19 +309,32 @@ internal static class WeLiveQuery
 			// IMPORTANT: Do NOT pass CREATE_NO_WINDOW alongside PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE!
 			// Combining CREATE_NO_WINDOW with ConPTY causes Windows to detach cmd.exe from the headless
 			// ConPTY, spawning a second non-headless conhost.exe (window flash) and yielding 0 bytes.
+			uint createFlags = EXTENDED_STARTUPINFO_PRESENT | (hJob != IntPtr.Zero ? CREATE_SUSPENDED : 0u);
+			launchFileTime = DateTime.UtcNow.ToFileTimeUtc();
 			if (!CreateProcessW(
 				null,
 				cmdBuf,
 				IntPtr.Zero,
 				IntPtr.Zero,
 				false,
-				EXTENDED_STARTUPINFO_PRESENT,
+				createFlags,
 				IntPtr.Zero,
 				Path.GetDirectoryName(weExe),
 				ref si,
 				out pi))
 			{
 				return null;
+			}
+
+			if (hJob != IntPtr.Zero)
+			{
+				assignedToJob = AssignProcessToJobObject(hJob, pi.hProcess);
+				if (ResumeThread(pi.hThread) == unchecked((uint)-1))
+				{
+					TerminateProcessTree(hJob, assignedToJob, pi.hProcess, pi.dwProcessId, launchFileTime);
+					treeTerminated = true;
+					return null;
+				}
 			}
 
 			var rawOut = new MemoryStream(1024);
@@ -302,16 +368,33 @@ internal static class WeLiveQuery
 			outRead = null;
 
 			uint wait = WaitForSingleObject(pi.hProcess, 3000);
-			if (wait != WAIT_OBJECT_0)
+			bool timedOut = wait != WAIT_OBJECT_0;
+			if (timedOut)
 			{
-				try { TerminateProcess(pi.hProcess, 1); } catch { }
+				TerminateProcessTree(hJob, assignedToJob, pi.hProcess, pi.dwProcessId, launchFileTime);
+				treeTerminated = true;
+			}
+			else
+			{
+				// Give ConPTY a brief moment to flush trailing bytes, then close it to signal EOF
+				Thread.Sleep(50);
 			}
 
-			// Give ConPTY a brief moment to flush trailing bytes, then close it to signal EOF
-			Thread.Sleep(50);
 			ClosePseudoConsole(hPC);
 			hPC = IntPtr.Zero;
-			readDone.Wait(800);
+			readDone.Wait(timedOut ? 200 : 800);
+
+			if (!treeTerminated)
+			{
+				// Clean up any straggling grandchild (e.g. wallpaper64.exe) even if cmd.exe exited early
+				TerminateProcessTree(hJob, assignedToJob, pi.hProcess, pi.dwProcessId, launchFileTime);
+				treeTerminated = true;
+			}
+
+			if (timedOut)
+			{
+				return null;
+			}
 
 			return ExtractWallpaperPath(rawOut.ToArray(), logOnFail: true);
 		}
@@ -321,6 +404,11 @@ internal static class WeLiveQuery
 		}
 		finally
 		{
+			if (!treeTerminated && (pi.hProcess != IntPtr.Zero || (assignedToJob && hJob != IntPtr.Zero)))
+			{
+				TerminateProcessTree(hJob, assignedToJob, pi.hProcess, pi.dwProcessId, launchFileTime);
+			}
+			if (hJob != IntPtr.Zero) { CloseHandle(hJob); }
 			if (pi.hThread != IntPtr.Zero) { CloseHandle(pi.hThread); }
 			if (pi.hProcess != IntPtr.Zero) { CloseHandle(pi.hProcess); }
 			if (hPC != IntPtr.Zero) { try { ClosePseudoConsole(hPC); } catch { } }
@@ -330,6 +418,124 @@ internal static class WeLiveQuery
 			inWrite?.Dispose();
 			outRead?.Dispose();
 			outWrite?.Dispose();
+		}
+	}
+
+	private static IntPtr CreateKillOnCloseJob()
+	{
+		IntPtr hJob = CreateJobObjectW(IntPtr.Zero, null);
+		if (hJob == IntPtr.Zero)
+		{
+			return IntPtr.Zero;
+		}
+		var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+		info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+		if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, ref info, (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION))))
+		{
+			CloseHandle(hJob);
+			return IntPtr.Zero;
+		}
+		return hJob;
+	}
+
+	private static void TerminateProcessTree(IntPtr hJob, bool assignedToJob, IntPtr hProcess, int rootPid, long launchFileTime)
+	{
+		if (assignedToJob && hJob != IntPtr.Zero)
+		{
+			try { TerminateJobObject(hJob, 1); } catch { }
+		}
+		else
+		{
+			if (rootPid > 0)
+			{
+				KillDescendantsFallback(rootPid, launchFileTime);
+			}
+			if (hProcess != IntPtr.Zero)
+			{
+				try { TerminateProcess(hProcess, 1); } catch { }
+			}
+		}
+		if (hProcess != IntPtr.Zero)
+		{
+			try { WaitForSingleObject(hProcess, 500); } catch { }
+		}
+	}
+
+	private static void KillDescendantsFallback(int rootPid, long launchFileTime)
+	{
+		IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (snap == IntPtr.Zero || snap == INVALID_HANDLE_VALUE)
+		{
+			return;
+		}
+		try
+		{
+			var childrenByParent = new Dictionary<uint, List<uint>>();
+			var pe = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W)) };
+			if (Process32FirstW(snap, ref pe))
+			{
+				do
+				{
+					if (!childrenByParent.TryGetValue(pe.th32ParentProcessID, out List<uint> list))
+					{
+						list = new List<uint>();
+						childrenByParent[pe.th32ParentProcessID] = list;
+					}
+					list.Add(pe.th32ProcessID);
+				} while (Process32NextW(snap, ref pe));
+			}
+
+			var queue = new Queue<uint>();
+			var visited = new HashSet<uint> { (uint)rootPid };
+			queue.Enqueue((uint)rootPid);
+			var descendants = new List<uint>();
+			while (queue.Count > 0)
+			{
+				uint cur = queue.Dequeue();
+				if (childrenByParent.TryGetValue(cur, out List<uint> kids))
+				{
+					foreach (uint kid in kids)
+					{
+						if (visited.Add(kid))
+						{
+							descendants.Add(kid);
+							queue.Enqueue(kid);
+						}
+					}
+				}
+			}
+
+			// Kill deepest descendants first; verify creation time to guard against PID reuse.
+			long minCreationFt = launchFileTime - 20_000_000L; // 2 seconds tolerance
+			for (int i = descendants.Count - 1; i >= 0; i--)
+			{
+				IntPtr hChild = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, descendants[i]);
+				if (hChild == IntPtr.Zero)
+				{
+					continue;
+				}
+				try
+				{
+					if (GetProcessTimes(hChild, out long createFt, out _, out _, out _) && createFt >= minCreationFt)
+					{
+						TerminateProcess(hChild, 1);
+					}
+				}
+				catch
+				{
+				}
+				finally
+				{
+					CloseHandle(hChild);
+				}
+			}
+		}
+		catch
+		{
+		}
+		finally
+		{
+			CloseHandle(snap);
 		}
 	}
 
@@ -475,14 +681,73 @@ internal static class WeLiveQuery
 		return s;
 	}
 
-	// ---- Win32 ConPTY interop ----
+	// ---- Win32 ConPTY & Job Object interop ----
 
 	private const int PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016;
 	private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+	private const uint CREATE_SUSPENDED = 0x00000004;
 	private const int STARTF_USESHOWWINDOW = 0x00000001;
 	private const int STARTF_FORCEOFFFEEDBACK = 0x00000080;
 	private const short SW_HIDE = 0;
 	private const uint WAIT_OBJECT_0 = 0x00000000;
+	private const int JobObjectExtendedLimitInformation = 9;
+	private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+	private const uint TH32CS_SNAPPROCESS = 0x00000002;
+	private const uint PROCESS_TERMINATE = 0x0001;
+	private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+	private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+	[StructLayout(LayoutKind.Sequential)]
+	private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+	{
+		public long PerProcessUserTimeLimit;
+		public long PerJobUserTimeLimit;
+		public uint LimitFlags;
+		public UIntPtr MinimumWorkingSetSize;
+		public UIntPtr MaximumWorkingSetSize;
+		public uint ActiveProcessLimit;
+		public UIntPtr Affinity;
+		public uint PriorityClass;
+		public uint SchedulingClass;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	private struct IO_COUNTERS
+	{
+		public ulong ReadOperationCount;
+		public ulong WriteOperationCount;
+		public ulong OtherOperationCount;
+		public ulong ReadTransferCount;
+		public ulong WriteTransferCount;
+		public ulong OtherTransferCount;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	{
+		public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+		public IO_COUNTERS IoInfo;
+		public UIntPtr ProcessMemoryLimit;
+		public UIntPtr JobMemoryLimit;
+		public UIntPtr PeakProcessMemoryUsed;
+		public UIntPtr PeakJobMemoryUsed;
+	}
+
+	[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+	private struct PROCESSENTRY32W
+	{
+		public uint dwSize;
+		public uint cntUsage;
+		public uint th32ProcessID;
+		public IntPtr th32DefaultHeapID;
+		public uint th32ModuleID;
+		public uint cntThreads;
+		public uint th32ParentProcessID;
+		public int pcPriClassBase;
+		public uint dwFlags;
+		[MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+		public string szExeFile;
+	}
 
 	[StructLayout(LayoutKind.Sequential)]
 	private struct COORD
@@ -569,4 +834,34 @@ internal static class WeLiveQuery
 
 	[DllImport("kernel32.dll", SetLastError = true)]
 	private static extern bool CloseHandle(IntPtr hObject);
+
+	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+	private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	private static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	private static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	private static extern uint ResumeThread(IntPtr hThread);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+	private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+	private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	private static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
 }

@@ -45,14 +45,7 @@ public class WindowsPlatform : IPlatform
 
 	public bool IsWallpaperEngineRunning()
 	{
-		try
-		{
-			return Process.GetProcessesByName("wallpaper64").Length > 0 || Process.GetProcessesByName("wallpaper32").Length > 0;
-		}
-		catch
-		{
-			return false;
-		}
+		return WeLiveQuery.IsWallpaperEngineRunning();
 	}
 
 	public int MonitorCount()
@@ -69,6 +62,7 @@ public class WindowsPlatform : IPlatform
 
 	public void OpenWallpaper(string exe, string projectJson, int monitor)
 	{
+		bool wasRunning = IsWallpaperEngineRunning();
 		ProcessStartInfo processStartInfo = new ProcessStartInfo();
 		processStartInfo.FileName = exe;
 		processStartInfo.Arguments = "-control openWallpaper -file \"" + projectJson + "\" -monitor " + monitor;
@@ -77,7 +71,26 @@ public class WindowsPlatform : IPlatform
 		processStartInfo.WorkingDirectory = Path.GetDirectoryName(exe);
 		ProcessStartInfo startInfo = processStartInfo;
 		using Process process = Process.Start(startInfo);
-		process?.WaitForExit(15000);
+		if (process != null && !process.WaitForExit(15000) && wasRunning)
+		{
+			// Only terminate a timed-out CLI forwarder when a main WE instance was already running
+			// and at least one other instance still exists, so we never kill the main WE host.
+			try
+			{
+				string procName = Path.GetFileNameWithoutExtension(exe);
+				Process[] same = Process.GetProcessesByName(procName);
+				int count = same.Length;
+				foreach (Process p in same) { p.Dispose(); }
+				if (count > 1)
+				{
+					process.Kill();
+					process.WaitForExit(500);
+				}
+			}
+			catch
+			{
+			}
+		}
 	}
 
 	public List<string> SteamLibraries()

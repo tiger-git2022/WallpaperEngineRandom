@@ -2,6 +2,12 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.14.6] - 2026-12-04
+
+### 修复
+- 修复 `WeLiveQuery` 在无头 ConPTY 模式下查询 Wallpaper Engine 实时壁纸超时或异常退出时，仅终止外壳 `cmd.exe` 而导致孙进程 `wallpaper64.exe -control getWallpaper` 残留/挂起在后台的问题：现使用 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `CREATE_SUSPENDED` 绑定）包裹整棵查询进程树，在超时、异常及清理阶段统一通过 `TerminateJobObject`（并提供进程快照后代回退清理）原子回收全部子孙进程。
+- 优化 `IsWallpaperEngineRunning` 判定与 `OpenWallpaper` 超时兜底：忽略所有线程均处于 `Suspended` 状态的僵尸辅助进程，并在主 WE 实例已运行时安全清理超时的 `-control openWallpaper` CLI 转发进程。
+
 ## [1.14.5] - 2026-12-04
 
 ### 修复
