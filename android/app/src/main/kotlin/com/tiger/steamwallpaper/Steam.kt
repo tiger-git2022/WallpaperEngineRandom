@@ -93,8 +93,8 @@ class Steam(
     @Volatile var expires: Long = 0L
         private set
 
-    private var token: String? = null
-    private var tokenTime = 0L
+    /** steamLoginSecure 里的 JWT（格式 SteamID||JWT），直接用作 IPublishedFileService 的 access_token。 */
+    @Volatile private var accessToken: String = ""
     private val profiles = HashMap<String, Profile>()
     private val profileGate = Semaphore(4)
 
@@ -106,7 +106,8 @@ class Steam(
             if (steamId.isEmpty()) return false
             cookies = emptyMap()
             steamId = ""
-            synchronized(this) { token = null }
+            expires = 0L
+            accessToken = ""
             return true
         }
         val map = LinkedHashMap<String, String>()
@@ -115,14 +116,21 @@ class Steam(
             if (eq > 0) map[part.substring(0, eq).trim()] = part.substring(eq + 1).trim()
         }
         var id = ""
+        var jwt = ""
         var exp = 0L
         map["steamLoginSecure"]?.let { sls ->
             val decoded = runCatching { URLDecoder.decode(sls, "UTF-8") }.getOrDefault(sls)
             val bar = decoded.indexOf('|')
-            if (bar > 0 && STEAM_ID.matches(decoded.substring(0, bar))) id = decoded.substring(0, bar)
-            exp = jwtExpiry(decoded.substringAfterLast('|'))
+            if (bar > 0 && STEAM_ID.matches(decoded.substring(0, bar))) {
+                id = decoded.substring(0, bar)
+                jwt = decoded.substringAfterLast('|')
+                exp = jwtExpiry(jwt)
+            }
         }
+        val tokenChanged = jwt != accessToken
         expires = exp
+        accessToken = jwt
+        if (tokenChanged && jwt.isNotEmpty()) lastRenewAt = null
         // sessionid 只是防跨站的随机值，表单里和 cookie 里一样即可；还没有时自己生成一个
         if (id.isNotEmpty() && "sessionid" !in map) {
             val sid = randomHex(24)
@@ -133,7 +141,6 @@ class Steam(
         cookies = map
         if (id == steamId) return false
         steamId = id
-        synchronized(this) { token = null }
         Log.i(if (id.isNotEmpty()) "已登录 Steam $id" else "未登录 Steam")
         return true
     }
@@ -146,7 +153,8 @@ class Steam(
         cookies = emptyMap()
         steamId = ""
         expires = 0L
-        synchronized(this) { token = null }
+        accessToken = ""
+        lastRenewAt = null
     }
 
     /** JWT 里的 exp（秒）；读不出来时当作一直有效（只在网页显示没登录时才续期）。 */
@@ -185,7 +193,6 @@ class Steam(
                 renewInHiddenWebView(webProfile, "$COMMUNITY/my/", COMMUNITY)
                 syncCookies()
             }
-            synchronized(this) { token = null }
             Log.i(
                 if (!loggedIn) "${label}续期登录后没登录了"
                 else "${label}续期登录：票据到 ${expText(expires)}（之前到 ${expText(before)}）",
@@ -266,25 +273,16 @@ class Steam(
         if (!loggedIn) throw SteamException(401, "需要先登录 Steam")
     }
 
-    /** 网页接口用的 webapi_token（登录后由社区页面发放，有效期约一天；这里每小时重取一次）。 */
+    /**
+     * 网页接口用的访问令牌：直接取 steamLoginSecure 里的 JWT（格式 SteamID||JWT，有效期约一天）。
+     * Steam 移除了 pointssummary/ajaxgetasyncconfig 的 webapi_token，但 WebView CookieManager 能直接读到
+     * HttpOnly 的 steamLoginSecure；快过期或接口拒绝时通过隐藏 WebView 续期。
+     */
     private suspend fun token(refresh: Boolean): String {
         requireLogin()
-        synchronized(this) {
-            val t = token
-            if (!refresh && t != null && System.currentTimeMillis() - tokenTime < 3600_000) return t
-        }
-        fun parse(text: String) = runCatching { JSONObject(text).optJSONObject("data")?.optString("webapi_token") }.getOrNull().orEmpty()
-        var t = parse(get("$COMMUNITY/pointssummary/ajaxgetasyncconfig"))
-        if (t.isEmpty() && loggedIn) {
-            // 没发令牌：登录票据过期了，续期后再要一次
-            ensureFresh(force = true)
-            t = parse(get("$COMMUNITY/pointssummary/ajaxgetasyncconfig"))
-        }
+        ensureFresh(force = refresh)
+        val t = accessToken
         if (t.isEmpty()) throw SteamException(401, "Steam 登录已失效，请重新登录")
-        synchronized(this) {
-            token = t
-            tokenTime = System.currentTimeMillis()
-        }
         return t
     }
 
@@ -313,8 +311,11 @@ class Steam(
                 http.newCall(Request.Builder().url(url).build()).execute().use { resp ->
                     val text = resp.body.string()
                     when {
-                        resp.code == 401 && attempt == 0 -> null
-                        !resp.isSuccessful -> throw SteamException(resp.code, "Steam 接口返回 ${resp.code}")
+                        (resp.code == 401 || resp.code == 403) && attempt == 0 -> null
+                        !resp.isSuccessful -> {
+                            Log.i("QueryFiles 返回 ${resp.code}：${text.take(200)}")
+                            throw SteamException(resp.code, "Steam 接口返回 ${resp.code}")
+                        }
                         else -> text
                     }
                 }

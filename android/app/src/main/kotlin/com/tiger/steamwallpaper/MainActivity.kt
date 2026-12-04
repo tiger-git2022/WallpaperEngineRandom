@@ -89,7 +89,7 @@ import androidx.compose.ui.unit.sp
 class MainActivity : ComponentActivity() {
     private val login = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         val w = App.instance.workshop
-        w.refreshLogin()
+        w.refreshLogin(reloggedIn = it.resultCode == RESULT_OK)
         App.instance.news.refreshLogin(force = true)
         if (w.me.loggedIn) w.toast("已登录 Steam")
     }

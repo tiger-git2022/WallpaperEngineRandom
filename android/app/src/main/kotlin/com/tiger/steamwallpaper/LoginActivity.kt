@@ -128,7 +128,7 @@ class LoginActivity : ComponentActivity() {
     }
 
     private fun check(url: String?) {
-        if (isFinishing || url == null || "/login" in url) return
+        if (isFinishing || url == null || !url.startsWith(Steam.COMMUNITY) || "/login" in url) return
         val cm = cookies()
         val ck = cm.getCookie(Steam.COMMUNITY)
         if (ck != null && "steamLoginSecure=" in ck) {

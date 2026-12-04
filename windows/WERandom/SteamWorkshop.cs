@@ -45,9 +45,8 @@ public sealed class SteamWorkshop
 	/// <summary>steamcommunity.com 的 cookie（名字 → 值），从 WebView2 复制过来。</summary>
 	private Dictionary<string, string> _cookies = new Dictionary<string, string>();
 
-	private string _token;
-
-	private DateTime _tokenTime;
+	/// <summary>steamLoginSecure 里的 JWT（格式 SteamID||JWT），直接用作 IPublishedFileService 的 access_token。</summary>
+	private string _accessToken = "";
 
 	private readonly Dictionary<string, Profile> _profiles = new Dictionary<string, Profile>();
 
@@ -131,6 +130,7 @@ public sealed class SteamWorkshop
 		}
 		string old = SteamId;
 		string id = "";
+		string jwt = "";
 		if (map.TryGetValue("steamLoginSecure", out string sls))
 		{
 			string decoded = Uri.UnescapeDataString(sls);
@@ -138,13 +138,23 @@ public sealed class SteamWorkshop
 			if (bar > 0 && Regex.IsMatch(decoded.Substring(0, bar), "^\\d{17}$"))
 			{
 				id = decoded.Substring(0, bar);
+				jwt = decoded.Substring(decoded.LastIndexOf('|') + 1);
+				LoginExpires = JwtExpiry(jwt);
 			}
-			LoginExpires = JwtExpiry(decoded.Substring(decoded.LastIndexOf('|') + 1));
+			else
+			{
+				LoginExpires = DateTime.MinValue;
+			}
 		}
 		else
 		{
 			LoginExpires = DateTime.MinValue;
 		}
+		if (jwt != _accessToken && jwt.Length > 0)
+		{
+			_lastRenew = DateTime.MinValue;
+		}
+		_accessToken = jwt;
 		// sessionid 只是防跨站的随机值，表单里和 cookie 里一样即可；还没有时自己生成一个
 		if (id.Length > 0 && !map.ContainsKey("sessionid"))
 		{
@@ -162,7 +172,6 @@ public sealed class SteamWorkshop
 		if (id != old)
 		{
 			SteamId = id;
-			_token = null;
 			_log.Log("创意工坊：" + Label + (id.Length > 0 ? " 已登录 Steam " + id : " 未登录 Steam"));
 			AuthChanged?.Invoke();
 		}
@@ -233,7 +242,6 @@ public sealed class SteamWorkshop
 		{
 			_log.Log("创意工坊：" + Label + " 续期登录出错：" + ex.Message);
 		}
-		_token = null;
 		_log.Log("创意工坊：" + Label + (LoginExpires > DateTime.UtcNow ? " 登录已续期，到 " + LoginExpires.ToLocalTime().ToString("MM-dd HH:mm") : " 续期失败（票据到 " + before.ToLocalTime().ToString("MM-dd HH:mm") + "），需要重新登录"));
 	}
 
@@ -323,22 +331,20 @@ public sealed class SteamWorkshop
 		}
 	}
 
-	/// <summary>网页接口用的 webapi_token（登录后由社区页面发放，有效期约一天；这里每小时重取一次）。</summary>
+	/// <summary>
+	/// 网页接口用的访问令牌：直接取 steamLoginSecure 里的 JWT（格式 SteamID||JWT，有效期约一天）。
+	/// Steam 移除了 pointssummary/ajaxgetasyncconfig 的 webapi_token，但 WebView2 CookieManager 能直接读到
+	/// HttpOnly 的 steamLoginSecure；快过期或接口拒绝时通过隐藏 WebView2 续期。
+	/// </summary>
 	private async Task<string> TokenAsync(bool refresh = false)
 	{
 		RequireLogin();
-		if (!refresh && _token != null && (DateTime.UtcNow - _tokenTime).TotalMinutes < 60)
-		{
-			return _token;
-		}
-		string text = await GetCommunityAsync(Community + "/pointssummary/ajaxgetasyncconfig");
-		string token = Json.ParseObj(text).Obj("data")?.Str("webapi_token") ?? "";
-		if (token.Length == 0)
+		await EnsureFreshAsync(force: refresh);
+		string token = _accessToken;
+		if (string.IsNullOrEmpty(token))
 		{
 			throw new SteamException(401, "Steam 登录已失效，请重新登录");
 		}
-		_token = token;
-		_tokenTime = DateTime.UtcNow;
 		return token;
 	}
 
@@ -369,12 +375,13 @@ public sealed class SteamWorkshop
 			string url = Api + "/IPublishedFileService/QueryFiles/v1/?access_token=" + Uri.EscapeDataString(token) + "&input_json=" + Uri.EscapeDataString(Json.Write(input, pretty: false));
 			using HttpResponseMessage resp = await _http.GetAsync(url);
 			string text = await resp.Content.ReadAsStringAsync();
-			if (resp.StatusCode == HttpStatusCode.Unauthorized && attempt == 0)
+			if ((resp.StatusCode == HttpStatusCode.Unauthorized || resp.StatusCode == HttpStatusCode.Forbidden) && attempt == 0)
 			{
 				continue;
 			}
 			if (!resp.IsSuccessStatusCode)
 			{
+				_log.Log("创意工坊：QueryFiles 返回 " + (int)resp.StatusCode + "：" + (text.Length > 200 ? text.Substring(0, 200) : text));
 				throw new SteamException((int)resp.StatusCode, "Steam 接口返回 " + (int)resp.StatusCode);
 			}
 			return text;

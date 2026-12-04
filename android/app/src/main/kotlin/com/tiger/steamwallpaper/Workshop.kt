@@ -154,8 +154,8 @@ class Workshop(val steam: Steam, val sub: Steam, val store: Store, private val s
 
     // ---- login ----
 
-    /** 重新读登录状态（启动、登录页关闭、回到前台时）。账号变了就重新加载。 */
-    fun refreshLogin() {
+    /** 重新读登录状态（启动、登录页关闭、回到前台时）。账号变了就重新加载；同号重新登录后重试失败的列表。 */
+    fun refreshLogin(reloggedIn: Boolean = false) {
         refreshSub()
         val changed = steam.syncCookies()
         scope.launch {
@@ -164,7 +164,13 @@ class Workshop(val steam: Steam, val sub: Steam, val store: Store, private val s
             loadRemoteSubs(force = store.remoteSubsOwner.isNotEmpty() && store.remoteSubsOwner != subscriber.steamId)
             syncRecentSubs()
         }
-        if (!changed && me.steamId == steam.steamId) return
+        if (!changed && me.steamId == steam.steamId) {
+            if (reloggedIn && steam.loggedIn) {
+                timeline?.takeIf { it.error != null }?.let { loadMore(it) }
+                browse?.takeIf { it.error != null }?.let { loadMore(it) }
+            }
+            return
+        }
         me = Me(steam.loggedIn, steam.steamId, store.profiles[steam.steamId]?.name ?: "", store.profiles[steam.steamId]?.avatar ?: "")
         if (steam.loggedIn) {
             scope.launch {
