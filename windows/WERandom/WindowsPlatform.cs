@@ -188,6 +188,13 @@ public class WindowsPlatform : IPlatform
 	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
 	private static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
 
+	public enum OcclusionLevel
+	{
+		None = 0,
+		Maximized = 1,
+		Fullscreen = 2
+	}
+
 	[DllImport("user32.dll")]
 	private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
@@ -197,26 +204,31 @@ public class WindowsPlatform : IPlatform
 	[DllImport("user32.dll")]
 	private static extern bool IsIconic(IntPtr hWnd);
 
+	[DllImport("user32.dll")]
+	private static extern bool IsZoomed(IntPtr hWnd);
+
+	[DllImport("user32.dll")]
+	private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+	[DllImport("user32.dll")]
+	private static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint pcrKey, out byte pbAlpha, out uint pdwFlags);
+
+	[DllImport("dwmapi.dll")]
+	private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+	[DllImport("dwmapi.dll")]
+	private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
 	private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
 	[DllImport("user32.dll")]
 	private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
-	private static bool WindowBelongsToProcess(IntPtr hWnd, string processName)
+	private static bool IsWindowCloaked(IntPtr hWnd)
 	{
-		if (hWnd == IntPtr.Zero || string.IsNullOrEmpty(processName))
-		{
-			return false;
-		}
 		try
 		{
-			GetWindowThreadProcessId(hWnd, out uint pid);
-			if (pid == 0)
-			{
-				return false;
-			}
-			using Process proc = Process.GetProcessById((int)pid);
-			return string.Equals(proc.ProcessName, processName, StringComparison.OrdinalIgnoreCase);
+			return DwmGetWindowAttribute(hWnd, 14 /* DWMWA_CLOAKED */, out int cloaked, sizeof(int)) == 0 && cloaked != 0;
 		}
 		catch
 		{
@@ -224,117 +236,227 @@ public class WindowsPlatform : IPlatform
 		}
 	}
 
-	/// <summary>
-	/// Returns true only when a foreground fullscreen application (excluding targetProcessName itself)
-	/// covers the monitor hosting a visible targetProcessName window.
-	/// Ordinary window focus changes or side-by-side windows return false.
-	/// </summary>
-	public static bool IsFullscreenCoveringProcess(string targetProcessName)
+	private static bool GetAccurateWindowRect(IntPtr hWnd, out RECT rect)
 	{
 		try
 		{
-			IntPtr fg = GetForegroundWindow();
-			if (fg == IntPtr.Zero || fg == GetShellWindow() || fg == GetDesktopWindow())
-			{
-				return false;
-			}
-			StringBuilder cls = new StringBuilder(256);
-			GetClassName(fg, cls, 256);
-			string className = cls.ToString();
-			switch (className)
-			{
-			case "Progman":
-			case "WorkerW":
-			case "Shell_TrayWnd":
-			case "Shell_SecondaryTrayWnd":
-				return false;
-			}
-			int style = GetWindowLong(fg, -16);
-			if ((style & 0xC00000) == 0xC00000)
-			{
-				return false;
-			}
-			int exStyle = GetWindowLong(fg, -20);
-			if (((uint)exStyle & 0x80u) != 0)
-			{
-				return false;
-			}
-			if (!GetWindowRect(fg, out RECT rect))
-			{
-				return false;
-			}
-			IntPtr fgMon = MonitorFromWindow(fg, 2u);
-			MONITORINFO info = default(MONITORINFO);
-			info.cbSize = Marshal.SizeOf(info);
-			if (!GetMonitorInfo(fgMon, ref info))
-			{
-				return false;
-			}
-			bool isFullscreen = rect.Left <= info.rcMonitor.Left && rect.Top <= info.rcMonitor.Top && rect.Right >= info.rcMonitor.Right && rect.Bottom >= info.rcMonitor.Bottom;
-			if (!isFullscreen)
-			{
-				return false;
-			}
-			if (!string.IsNullOrEmpty(targetProcessName) && WindowBelongsToProcess(fg, targetProcessName))
-			{
-				return false;
-			}
-			if (string.IsNullOrEmpty(targetProcessName))
+			if (DwmGetWindowAttribute(hWnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out rect, Marshal.SizeOf(typeof(RECT))) == 0
+				&& rect.Right > rect.Left && rect.Bottom > rect.Top)
 			{
 				return true;
 			}
-			// Check whether any visible targetProcessName window is on the same monitor as the fullscreen app.
-			HashSet<uint> targetPids = new HashSet<uint>();
-			Process[] procs = Process.GetProcessesByName(targetProcessName);
-			try
-			{
-				foreach (Process p in procs)
-				{
-					targetPids.Add((uint)p.Id);
-				}
-			}
-			finally
-			{
-				foreach (Process p in procs)
-				{
-					p.Dispose();
-				}
-			}
-			if (targetPids.Count == 0)
-			{
-				return true;
-			}
-			bool foundTargetWindow = false;
-			bool sameMonitor = false;
-			EnumWindows((hWnd, _) =>
-			{
-				if (!IsWindowVisible(hWnd) || IsIconic(hWnd))
-				{
-					return true;
-				}
-				GetWindowThreadProcessId(hWnd, out uint pid);
-				if (!targetPids.Contains(pid))
-				{
-					return true;
-				}
-				if (!GetWindowRect(hWnd, out RECT tr) || (tr.Right - tr.Left) < 200 || (tr.Bottom - tr.Top) < 150)
-				{
-					return true;
-				}
-				foundTargetWindow = true;
-				if (MonitorFromWindow(hWnd, 2u) == fgMon)
-				{
-					sameMonitor = true;
-					return false;
-				}
-				return true;
-			}, IntPtr.Zero);
-			return !foundTargetWindow || sameMonitor;
 		}
 		catch
 		{
+		}
+		return GetWindowRect(hWnd, out rect);
+	}
+
+	private static bool IsOpaqueOccludingWindow(IntPtr hWnd, IntPtr shellWnd, IntPtr desktopWnd, HashSet<uint> excludedPids, out int style)
+	{
+		style = 0;
+		if (hWnd == IntPtr.Zero || hWnd == shellWnd || hWnd == desktopWnd)
+		{
 			return false;
 		}
+		if (!IsWindowVisible(hWnd) || IsIconic(hWnd) || IsWindowCloaked(hWnd))
+		{
+			return false;
+		}
+		if (excludedPids != null && excludedPids.Count > 0)
+		{
+			GetWindowThreadProcessId(hWnd, out uint pid);
+			if (excludedPids.Contains(pid))
+			{
+				return false;
+			}
+		}
+		int exStyle = GetWindowLong(hWnd, -20);
+		// Skip tool windows and click-through transparent overlays
+		if (((uint)exStyle & 0x80u) != 0 || ((uint)exStyle & 0x20u) != 0)
+		{
+			return false;
+		}
+		// Skip transparent / per-pixel layered overlays (e.g. TranslucentTB, eye-care tints, transparent BetterGravity overlays)
+		if (((uint)exStyle & 0x80000u) != 0)
+		{
+			if (!GetLayeredWindowAttributes(hWnd, out _, out byte alpha, out uint flags))
+			{
+				return false;
+			}
+			if ((flags & 0x2u) != 0 && alpha < 240)
+			{
+				return false;
+			}
+		}
+		StringBuilder cls = new StringBuilder(256);
+		GetClassName(hWnd, cls, 256);
+		string className = cls.ToString();
+		switch (className)
+		{
+		case "Progman":
+		case "WorkerW":
+		case "Shell_TrayWnd":
+		case "Shell_SecondaryTrayWnd":
+			return false;
+		}
+		style = GetWindowLong(hWnd, -16);
+		return true;
+	}
+
+	private static bool CoversRect(RECT outer, RECT inner, int tolerance)
+	{
+		return outer.Left <= inner.Left + tolerance
+			&& outer.Top <= inner.Top + tolerance
+			&& outer.Right >= inner.Right - tolerance
+			&& outer.Bottom >= inner.Bottom - tolerance;
+	}
+
+	/// <summary>
+	/// Computes the minimum occlusion level across ALL visible, non-cloaked main windows of targetProcessName.
+	/// Returns None if any visible target window remains uncovered; Maximized if every visible target window
+	/// is completely covered by an opaque maximized/work-area window above it in Z-order; Fullscreen if every
+	/// visible target window is covered by a true/borderless fullscreen app (or all target windows are cloaked
+	/// on another Virtual Desktop).
+	/// </summary>
+	public static OcclusionLevel GetProcessOcclusionLevel(string targetProcessName)
+	{
+		try
+		{
+			IntPtr shellWnd = GetShellWindow();
+			IntPtr desktopWnd = GetDesktopWindow();
+
+			HashSet<uint> targetPids = new HashSet<uint>();
+			if (!string.IsNullOrEmpty(targetProcessName))
+			{
+				Process[] procs = Process.GetProcessesByName(targetProcessName);
+				try
+				{
+					foreach (Process p in procs)
+					{
+						targetPids.Add((uint)p.Id);
+					}
+				}
+				finally
+				{
+					foreach (Process p in procs)
+					{
+						p.Dispose();
+					}
+				}
+			}
+
+			List<IntPtr> visibleTargets = new List<IntPtr>();
+			bool foundCloakedTarget = false;
+			if (targetPids.Count > 0)
+			{
+				EnumWindows((hWnd, _) =>
+				{
+					GetWindowThreadProcessId(hWnd, out uint pid);
+					if (!targetPids.Contains(pid))
+					{
+						return true;
+					}
+					if (!IsWindowVisible(hWnd) || IsIconic(hWnd))
+					{
+						return true;
+					}
+					if (!GetAccurateWindowRect(hWnd, out RECT tr) || (tr.Right - tr.Left) < 200 || (tr.Bottom - tr.Top) < 150)
+					{
+						return true;
+					}
+					if (IsWindowCloaked(hWnd))
+					{
+						foundCloakedTarget = true;
+						return true;
+					}
+					visibleTargets.Add(hWnd);
+					return true;
+				}, IntPtr.Zero);
+			}
+
+			if (visibleTargets.Count == 0)
+			{
+				if (foundCloakedTarget)
+				{
+					return OcclusionLevel.Fullscreen;
+				}
+				// Fallback when target process has no matched window (e.g. testing in another host)
+				IntPtr fg = GetForegroundWindow();
+				if (IsOpaqueOccludingWindow(fg, shellWnd, desktopWnd, targetPids, out int fgStyle)
+					&& (fgStyle & 0xC00000) != 0xC00000
+					&& GetAccurateWindowRect(fg, out RECT fgRect))
+				{
+					MONITORINFO fgMonInfo = default(MONITORINFO);
+					fgMonInfo.cbSize = Marshal.SizeOf(fgMonInfo);
+					if (GetMonitorInfo(MonitorFromWindow(fg, 2u), ref fgMonInfo)
+						&& CoversRect(fgRect, fgMonInfo.rcMonitor, 2))
+					{
+						return OcclusionLevel.Fullscreen;
+					}
+				}
+				return OcclusionLevel.None;
+			}
+
+			OcclusionLevel minLevel = OcclusionLevel.Fullscreen;
+			foreach (IntPtr targetHwnd in visibleTargets)
+			{
+				if (!GetAccurateWindowRect(targetHwnd, out RECT targetRect))
+				{
+					return OcclusionLevel.None;
+				}
+				IntPtr targetMon = MonitorFromWindow(targetHwnd, 2u);
+				MONITORINFO monInfo = default(MONITORINFO);
+				monInfo.cbSize = Marshal.SizeOf(monInfo);
+				if (!GetMonitorInfo(targetMon, ref monInfo))
+				{
+					return OcclusionLevel.None;
+				}
+
+				OcclusionLevel winLevel = OcclusionLevel.None;
+				IntPtr cur = GetWindow(targetHwnd, 3u /* GW_HWNDPREV */);
+				int guard = 0;
+				while (cur != IntPtr.Zero && guard++ < 128)
+				{
+					if (IsOpaqueOccludingWindow(cur, shellWnd, desktopWnd, targetPids, out int style)
+						&& GetAccurateWindowRect(cur, out RECT wRect))
+					{
+						if ((style & 0xC00000) != 0xC00000 && CoversRect(wRect, monInfo.rcMonitor, 2))
+						{
+							winLevel = OcclusionLevel.Fullscreen;
+							break;
+						}
+						if (winLevel < OcclusionLevel.Maximized
+							&& (IsZoomed(cur) || CoversRect(wRect, monInfo.rcWork, 4))
+							&& CoversRect(wRect, targetRect, 8))
+						{
+							winLevel = OcclusionLevel.Maximized;
+						}
+					}
+					cur = GetWindow(cur, 3u /* GW_HWNDPREV */);
+				}
+
+				if (winLevel < minLevel)
+				{
+					minLevel = winLevel;
+				}
+				if (minLevel == OcclusionLevel.None)
+				{
+					return OcclusionLevel.None;
+				}
+			}
+
+			return minLevel;
+		}
+		catch
+		{
+			return OcclusionLevel.None;
+		}
+	}
+
+	public static bool IsFullscreenCoveringProcess(string targetProcessName)
+	{
+		return GetProcessOcclusionLevel(targetProcessName) == OcclusionLevel.Fullscreen;
 	}
 
 	public static bool IsFullscreenAppInForeground()

@@ -141,7 +141,7 @@ public sealed class BgVideoService : IDisposable
 	private int _livePollMisses;
 	private int _refreshingFlag;
 	private int _refreshQueuedFlag;
-	private volatile bool _fullscreenOccluded;
+	private int _occlusionLevel;
 	private long _lastOcclusionPollMs;
 
 	public event Action StateChanged;
@@ -567,6 +567,26 @@ public sealed class BgVideoService : IDisposable
 		CheckFullscreenOcclusion();
 	}
 
+	private static string OcclusionLevelName(WindowsPlatform.OcclusionLevel level)
+	{
+		switch (level)
+		{
+		case WindowsPlatform.OcclusionLevel.Fullscreen:
+			return "fullscreen";
+		case WindowsPlatform.OcclusionLevel.Maximized:
+			return "maximized";
+		default:
+			return "none";
+		}
+	}
+
+	private string BuildOcclusionPayload(WindowsPlatform.OcclusionLevel level)
+	{
+		bool isFullscreen = level == WindowsPlatform.OcclusionLevel.Fullscreen;
+		return "{\"occluded\":" + (isFullscreen ? "true" : "false")
+			+ ",\"level\":\"" + OcclusionLevelName(level) + "\"}";
+	}
+
 	private void CheckFullscreenOcclusion()
 	{
 		if (!_running)
@@ -580,7 +600,7 @@ public sealed class BgVideoService : IDisposable
 		}
 		if (!hasClients)
 		{
-			_fullscreenOccluded = false;
+			Interlocked.Exchange(ref _occlusionLevel, (int)WindowsPlatform.OcclusionLevel.None);
 			return;
 		}
 		long nowMs = UtcNowMs();
@@ -589,11 +609,11 @@ public sealed class BgVideoService : IDisposable
 			return;
 		}
 		Interlocked.Exchange(ref _lastOcclusionPollMs, nowMs);
-		bool occluded = WindowsPlatform.IsFullscreenCoveringProcess("Antigravity");
-		if (occluded != _fullscreenOccluded)
+		WindowsPlatform.OcclusionLevel nextLevel = WindowsPlatform.GetProcessOcclusionLevel("Antigravity");
+		int prev = Interlocked.Exchange(ref _occlusionLevel, (int)nextLevel);
+		if (prev != (int)nextLevel)
 		{
-			_fullscreenOccluded = occluded;
-			BroadcastSse("occlusion", "{\"occluded\":" + (occluded ? "true" : "false") + "}");
+			BroadcastSse("occlusion", BuildOcclusionPayload(nextLevel));
 		}
 	}
 
@@ -1984,7 +2004,9 @@ public sealed class BgVideoService : IDisposable
 		{
 			root["desktop"] = null;
 		}
-		root["occluded"] = _fullscreenOccluded;
+		WindowsPlatform.OcclusionLevel curLevel = (WindowsPlatform.OcclusionLevel)Volatile.Read(ref _occlusionLevel);
+		root["occluded"] = curLevel == WindowsPlatform.OcclusionLevel.Fullscreen;
+		root["occlusionLevel"] = OcclusionLevelName(curLevel);
 		return root;
 	}
 
@@ -2480,7 +2502,7 @@ public sealed class BgVideoService : IDisposable
 				currentJson = Json.Write(BuildCurrentJObjLocked(), pretty: false);
 			}
 			string settingsJson = Json.Write(BuildSettingsJObj(), pretty: false);
-			string occlusionJson = "{\"occluded\":" + (_fullscreenOccluded ? "true" : "false") + "}";
+			string occlusionJson = BuildOcclusionPayload((WindowsPlatform.OcclusionLevel)Volatile.Read(ref _occlusionLevel));
 			string initPayload = head
 				+ "retry: 1000\n\n"
 				+ "event: wallpaper\ndata: " + currentJson + "\n\n"
