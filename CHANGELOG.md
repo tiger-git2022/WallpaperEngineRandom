@@ -2,6 +2,15 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.14.8] - 2026-12-07
+
+### 新增与优化
+- 背景视频同步服务（`BgVideoService`）新增 **Z-order 窗口遮挡检测与三级 SSE 推送**（`event: occlusion` + `/api/current` `occlusionLevel`：`none` / `maximized` / `fullscreen`）：
+  - 过滤 `DWMWA_CLOAKED` 虚拟桌面/挂起 UWP 窗口、最小化窗口、`WS_EX_TOOLWINDOW`、`WS_EX_TRANSPARENT` 及透明/低透明度 `WS_EX_LAYERED` 叠层，并使用 `DWMWA_EXTENDED_FRAME_BOUNDS` 获取精确窗口边界；
+  - 多窗口/多屏场景下仅当**所有可见且未 Cloak 的 Antigravity 主窗口都被不透明窗口遮挡**（或全部位于其他虚拟桌面）时才触发遮挡状态，避免副屏或分屏并排被误暂停；
+  - 配合 BetterGravity `wallpaper-engine` 插件新增的「窗口被遮挡时自动暂停」三档选项（仅全屏 / 全屏或同屏最大化覆盖 / 关闭），可在被遮挡时自动停流省电，切回 0 延迟无缝恢复。
+- 优化桌面实时镜像推流（`ServeDesktopMjpeg`）后台功耗：将系统定时器精度需求从 `1 ms` 放宽至 `4 ms`（仅在有推流连接时生效），并将无新帧时的 `1 ms` 忙等改为 `5–12 ms` 温和休眠，在保持 30 fps 流畅度的同时显著降低 `WERandom.exe` 长期后台 CPU 占用。
+
 ## [1.14.7] - 2026-12-05
 
 ### 修复

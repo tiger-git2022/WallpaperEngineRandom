@@ -93,6 +93,12 @@ public sealed class BgVideoService : IDisposable
 	private static readonly Regex PreviewRouteRe = new Regex("^/preview/(\\d+)$", RegexOptions.Compiled);
 	private static readonly Regex RangeHeaderRe = new Regex("^bytes=(\\d*)-(\\d*)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+	[DllImport("winmm.dll")]
+	private static extern uint timeBeginPeriod(uint uPeriod);
+
+	[DllImport("winmm.dll")]
+	private static extern uint timeEndPeriod(uint uPeriod);
+
 	private static readonly HashSet<string> VideoExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".mp4", ".webm" };
 	private static readonly string[] PreviewCandidates = { "preview.jpg", "preview.gif", "preview.png", "preview.jpeg", "preview.webp" };
 	private const int MaxMediaRevisions = 32;
@@ -2665,8 +2671,10 @@ public sealed class BgVideoService : IDisposable
 		using var sendBuf = new MemoryStream(196608);
 		WgcD3D11Capture wgc = null;
 		using var gdiFallback = new DesktopWallpaperCapture.Session();
+		bool timerBoosted = false;
 		try
 		{
+			try { timerBoosted = timeBeginPeriod(4) == 0; } catch { }
 			while (_running && IsDesktopStreamMode())
 			{
 				int fps = Math.Min(60, Math.Max(5, _engine.Cfg.BgVideoStreamFps));
@@ -2847,6 +2855,10 @@ public sealed class BgVideoService : IDisposable
 		}
 		finally
 		{
+			if (timerBoosted)
+			{
+				try { timeEndPeriod(4); } catch { }
+			}
 			wgc?.Dispose();
 			lock (_stateLock)
 			{
