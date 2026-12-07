@@ -188,6 +188,155 @@ public class WindowsPlatform : IPlatform
 	[DllImport("user32.dll", CharSet = CharSet.Unicode)]
 	private static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
 
+	[DllImport("user32.dll")]
+	private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+	[DllImport("user32.dll")]
+	private static extern bool IsWindowVisible(IntPtr hWnd);
+
+	[DllImport("user32.dll")]
+	private static extern bool IsIconic(IntPtr hWnd);
+
+	private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+	[DllImport("user32.dll")]
+	private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+	private static bool WindowBelongsToProcess(IntPtr hWnd, string processName)
+	{
+		if (hWnd == IntPtr.Zero || string.IsNullOrEmpty(processName))
+		{
+			return false;
+		}
+		try
+		{
+			GetWindowThreadProcessId(hWnd, out uint pid);
+			if (pid == 0)
+			{
+				return false;
+			}
+			using Process proc = Process.GetProcessById((int)pid);
+			return string.Equals(proc.ProcessName, processName, StringComparison.OrdinalIgnoreCase);
+		}
+		catch
+		{
+			return false;
+		}
+	}
+
+	/// <summary>
+	/// Returns true only when a foreground fullscreen application (excluding targetProcessName itself)
+	/// covers the monitor hosting a visible targetProcessName window.
+	/// Ordinary window focus changes or side-by-side windows return false.
+	/// </summary>
+	public static bool IsFullscreenCoveringProcess(string targetProcessName)
+	{
+		try
+		{
+			IntPtr fg = GetForegroundWindow();
+			if (fg == IntPtr.Zero || fg == GetShellWindow() || fg == GetDesktopWindow())
+			{
+				return false;
+			}
+			StringBuilder cls = new StringBuilder(256);
+			GetClassName(fg, cls, 256);
+			string className = cls.ToString();
+			switch (className)
+			{
+			case "Progman":
+			case "WorkerW":
+			case "Shell_TrayWnd":
+			case "Shell_SecondaryTrayWnd":
+				return false;
+			}
+			int style = GetWindowLong(fg, -16);
+			if ((style & 0xC00000) == 0xC00000)
+			{
+				return false;
+			}
+			int exStyle = GetWindowLong(fg, -20);
+			if (((uint)exStyle & 0x80u) != 0)
+			{
+				return false;
+			}
+			if (!GetWindowRect(fg, out RECT rect))
+			{
+				return false;
+			}
+			IntPtr fgMon = MonitorFromWindow(fg, 2u);
+			MONITORINFO info = default(MONITORINFO);
+			info.cbSize = Marshal.SizeOf(info);
+			if (!GetMonitorInfo(fgMon, ref info))
+			{
+				return false;
+			}
+			bool isFullscreen = rect.Left <= info.rcMonitor.Left && rect.Top <= info.rcMonitor.Top && rect.Right >= info.rcMonitor.Right && rect.Bottom >= info.rcMonitor.Bottom;
+			if (!isFullscreen)
+			{
+				return false;
+			}
+			if (!string.IsNullOrEmpty(targetProcessName) && WindowBelongsToProcess(fg, targetProcessName))
+			{
+				return false;
+			}
+			if (string.IsNullOrEmpty(targetProcessName))
+			{
+				return true;
+			}
+			// Check whether any visible targetProcessName window is on the same monitor as the fullscreen app.
+			HashSet<uint> targetPids = new HashSet<uint>();
+			Process[] procs = Process.GetProcessesByName(targetProcessName);
+			try
+			{
+				foreach (Process p in procs)
+				{
+					targetPids.Add((uint)p.Id);
+				}
+			}
+			finally
+			{
+				foreach (Process p in procs)
+				{
+					p.Dispose();
+				}
+			}
+			if (targetPids.Count == 0)
+			{
+				return true;
+			}
+			bool foundTargetWindow = false;
+			bool sameMonitor = false;
+			EnumWindows((hWnd, _) =>
+			{
+				if (!IsWindowVisible(hWnd) || IsIconic(hWnd))
+				{
+					return true;
+				}
+				GetWindowThreadProcessId(hWnd, out uint pid);
+				if (!targetPids.Contains(pid))
+				{
+					return true;
+				}
+				if (!GetWindowRect(hWnd, out RECT tr) || (tr.Right - tr.Left) < 200 || (tr.Bottom - tr.Top) < 150)
+				{
+					return true;
+				}
+				foundTargetWindow = true;
+				if (MonitorFromWindow(hWnd, 2u) == fgMon)
+				{
+					sameMonitor = true;
+					return false;
+				}
+				return true;
+			}, IntPtr.Zero);
+			return !foundTargetWindow || sameMonitor;
+		}
+		catch
+		{
+			return false;
+		}
+	}
+
 	public static bool IsFullscreenAppInForeground()
 	{
 		try

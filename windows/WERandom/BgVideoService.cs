@@ -93,11 +93,6 @@ public sealed class BgVideoService : IDisposable
 	private static readonly Regex PreviewRouteRe = new Regex("^/preview/(\\d+)$", RegexOptions.Compiled);
 	private static readonly Regex RangeHeaderRe = new Regex("^bytes=(\\d*)-(\\d*)$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-	[DllImport("winmm.dll")]
-	private static extern uint timeBeginPeriod(uint uPeriod);
-
-	[DllImport("winmm.dll")]
-	private static extern uint timeEndPeriod(uint uPeriod);
 	private static readonly HashSet<string> VideoExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".mp4", ".webm" };
 	private static readonly string[] PreviewCandidates = { "preview.jpg", "preview.gif", "preview.png", "preview.jpeg", "preview.webp" };
 	private const int MaxMediaRevisions = 32;
@@ -146,6 +141,8 @@ public sealed class BgVideoService : IDisposable
 	private int _livePollMisses;
 	private int _refreshingFlag;
 	private int _refreshQueuedFlag;
+	private volatile bool _fullscreenOccluded;
+	private long _lastOcclusionPollMs;
 
 	public event Action StateChanged;
 	public event Action SettingsChanged;
@@ -566,6 +563,37 @@ public sealed class BgVideoService : IDisposable
 		else
 		{
 			PollLiveWallpaperAsync(force: false);
+		}
+		CheckFullscreenOcclusion();
+	}
+
+	private void CheckFullscreenOcclusion()
+	{
+		if (!_running)
+		{
+			return;
+		}
+		bool hasClients;
+		lock (_clientsLock)
+		{
+			hasClients = _clients.Count > 0;
+		}
+		if (!hasClients)
+		{
+			_fullscreenOccluded = false;
+			return;
+		}
+		long nowMs = UtcNowMs();
+		if (nowMs - Interlocked.Read(ref _lastOcclusionPollMs) < 900)
+		{
+			return;
+		}
+		Interlocked.Exchange(ref _lastOcclusionPollMs, nowMs);
+		bool occluded = WindowsPlatform.IsFullscreenCoveringProcess("Antigravity");
+		if (occluded != _fullscreenOccluded)
+		{
+			_fullscreenOccluded = occluded;
+			BroadcastSse("occlusion", "{\"occluded\":" + (occluded ? "true" : "false") + "}");
 		}
 	}
 
@@ -1956,6 +1984,7 @@ public sealed class BgVideoService : IDisposable
 		{
 			root["desktop"] = null;
 		}
+		root["occluded"] = _fullscreenOccluded;
 		return root;
 	}
 
@@ -2451,10 +2480,12 @@ public sealed class BgVideoService : IDisposable
 				currentJson = Json.Write(BuildCurrentJObjLocked(), pretty: false);
 			}
 			string settingsJson = Json.Write(BuildSettingsJObj(), pretty: false);
+			string occlusionJson = "{\"occluded\":" + (_fullscreenOccluded ? "true" : "false") + "}";
 			string initPayload = head
 				+ "retry: 1000\n\n"
 				+ "event: wallpaper\ndata: " + currentJson + "\n\n"
-				+ "event: settings\ndata: " + settingsJson + "\n\n";
+				+ "event: settings\ndata: " + settingsJson + "\n\n"
+				+ "event: occlusion\ndata: " + occlusionJson + "\n\n";
 			byte[] bytes = Encoding.UTF8.GetBytes(initPayload);
 			lock (client.WriteLock)
 			{
@@ -2612,10 +2643,8 @@ public sealed class BgVideoService : IDisposable
 		using var sendBuf = new MemoryStream(196608);
 		WgcD3D11Capture wgc = null;
 		using var gdiFallback = new DesktopWallpaperCapture.Session();
-		bool timerBoosted = false;
 		try
 		{
-			try { timerBoosted = timeBeginPeriod(1) == 0; } catch { }
 			while (_running && IsDesktopStreamMode())
 			{
 				int fps = Math.Min(60, Math.Max(5, _engine.Cfg.BgVideoStreamFps));
@@ -2725,7 +2754,7 @@ public sealed class BgVideoService : IDisposable
 						}
 						else
 						{
-							Thread.Sleep(1);
+							Thread.Sleep(Math.Max(5, Math.Min(12, 1000 / Math.Max(10, fps * 3))));
 							continue;
 						}
 					}
@@ -2796,10 +2825,6 @@ public sealed class BgVideoService : IDisposable
 		}
 		finally
 		{
-			if (timerBoosted)
-			{
-				try { timeEndPeriod(1); } catch { }
-			}
 			wgc?.Dispose();
 			lock (_stateLock)
 			{
