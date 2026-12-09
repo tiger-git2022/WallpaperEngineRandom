@@ -92,15 +92,24 @@ class Updater(private val app: App, private val http: OkHttpClient, private val 
 
     private suspend fun latest(): Release? = withContext(Dispatchers.IO) {
         try {
-            fromApi()
+            latestFromHost(useProxy = true)
         } catch (e: Exception) {
-            Log.i("GitHub 接口读取失败（${e.message}），改读 releases.atom")
-            fromAtom()
+            Log.i("自定义反代读取失败（${e.message}），回退 GitHub 官方")
+            latestFromHost(useProxy = false)
         }
     }
 
-    private fun fromApi(): Release? {
-        val req = Request.Builder().url("https://api.github.com/repos/$repo/releases?per_page=30")
+    private fun latestFromHost(useProxy: Boolean): Release? =
+        try {
+            fromApi(useProxy)
+        } catch (e: Exception) {
+            Log.i("GitHub 接口读取失败（${e.message}），改读 releases.atom")
+            fromAtom(useProxy)
+        }
+
+    private fun fromApi(useProxy: Boolean): Release? {
+        val apiBase = if (useProxy) "$PROXY_ORIGIN/api/repos/$repo" else "https://api.github.com/repos/$repo"
+        val req = Request.Builder().url("$apiBase/releases?per_page=30")
             .header("Accept", "application/vnd.github+json").header("User-Agent", "SteamWallpaper").build()
         val text = http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw Exception("GitHub 返回 ${resp.code}")
@@ -116,7 +125,8 @@ class Updater(private val app: App, private val http: OkHttpClient, private val 
             val assets = r.optJSONArray("assets") ?: continue
             val apk = (0 until assets.length()).map { assets.getJSONObject(it) }.firstOrNull { it.optString("name").endsWith(".apk") } ?: continue
             if (best == null || compare(version, best.version) > 0) {
-                best = Release(version, r.optString("body"), apk.optString("browser_download_url"), apk.optLong("size"), r.optString("html_url"))
+                val apkUrl = toProxyUrl(apk.optString("browser_download_url"), useProxy)
+                best = Release(version, r.optString("body"), apkUrl, apk.optLong("size"), r.optString("html_url"))
             }
         }
         return best
@@ -126,8 +136,16 @@ class Updater(private val app: App, private val http: OkHttpClient, private val 
      * 预发布 android-test 里的测试包（SteamWallpaper-test.apk）：上传时间比这个测试包的编译时间晚 2 分钟以上，就是新的。
      * 版本号不变，装上去覆盖原来的。
      */
-    private fun testBuild(): Release? {
-        val req = Request.Builder().url("https://api.github.com/repos/$repo/releases/tags/android-test")
+    private fun testBuild(): Release? =
+        try {
+            testBuildFrom(useProxy = true)
+        } catch (_: Exception) {
+            testBuildFrom(useProxy = false)
+        }
+
+    private fun testBuildFrom(useProxy: Boolean): Release? {
+        val apiBase = if (useProxy) "$PROXY_ORIGIN/api/repos/$repo" else "https://api.github.com/repos/$repo"
+        val req = Request.Builder().url("$apiBase/releases/tags/android-test")
             .header("Accept", "application/vnd.github+json").header("User-Agent", "SteamWallpaper").build()
         val text = http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw Exception("GitHub 返回 ${resp.code}")
@@ -139,24 +157,34 @@ class Updater(private val app: App, private val http: OkHttpClient, private val 
         val time = runCatching { java.time.Instant.parse(apk.optString("updated_at")).toEpochMilli() }.getOrNull() ?: return null
         if (time <= BuildConfig.BUILD_TIME + 120_000L) return null
         val at = java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(java.time.ZoneId.systemDefault()).format(java.time.Instant.ofEpochMilli(time))
+        val apkUrl = toProxyUrl(apk.optString("browser_download_url"), useProxy)
         return Release(
-            "test-$time", "测试包，${at} 上传。装上后覆盖现在的测试包，数据和登录都保留。", apk.optString("browser_download_url"), apk.optLong("size"),
+            "test-$time", "测试包，${at} 上传。装上后覆盖现在的测试包，数据和登录都保留。", apkUrl, apk.optLong("size"),
             r.optString("html_url"), title = "测试包（$at）", fileName = TEST_APK,
         )
     }
 
     /** releases.atom 不占接口的额度；APK 的文件名是固定格式，可以直接拼出下载地址。 */
-    private fun fromAtom(): Release? {
-        val req = Request.Builder().url("https://github.com/$repo/releases.atom").header("User-Agent", "SteamWallpaper").build()
+    private fun fromAtom(useProxy: Boolean): Release? {
+        val siteBase = if (useProxy) "$PROXY_GITHUB_PREFIX$repo" else "https://github.com/$repo"
+        val req = Request.Builder().url("$siteBase/releases.atom").header("User-Agent", "SteamWallpaper").build()
         val text = http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw Exception("GitHub 返回 ${resp.code}")
             resp.body.string()
         }
         val version = Regex("/releases/tag/android-v(\\d+\\.\\d+\\.\\d+)\"").findAll(text).map { it.groupValues[1] }
             .maxWithOrNull { a, b -> compare(a, b) } ?: return null
-        val base = "https://github.com/$repo/releases"
-        return Release(version, "", "$base/download/android-v$version/${apkName(version)}", 0, "$base/tag/android-v$version")
+        val base = "$siteBase/releases"
+        val pageBase = "https://github.com/$repo/releases"
+        return Release(version, "", "$base/download/android-v$version/${apkName(version)}", 0, "$pageBase/tag/android-v$version")
     }
+
+    private fun toProxyUrl(url: String, useProxy: Boolean): String =
+        if (useProxy && url.startsWith("https://github.com/")) {
+            PROXY_GITHUB_PREFIX + url.removePrefix("https://github.com/")
+        } else {
+            url
+        }
 
     fun download(activity: Activity) {
         val r = available ?: return
@@ -176,11 +204,20 @@ class Updater(private val app: App, private val http: OkHttpClient, private val 
         }
     }
 
-    private fun fetch(r: Release): File {
+    private fun fetch(r: Release): File =
+        try {
+            fetchFrom(r, r.apkUrl)
+        } catch (e: Exception) {
+            if (!r.apkUrl.startsWith(PROXY_GITHUB_PREFIX)) throw e
+            val directUrl = "https://github.com/" + r.apkUrl.removePrefix(PROXY_GITHUB_PREFIX)
+            fetchFrom(r, directUrl)
+        }
+
+    private fun fetchFrom(r: Release, url: String): File {
         val dir = File(app.cacheDir, "update").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
         val file = File(dir, r.fileName)
-        http.newCall(Request.Builder().url(r.apkUrl).build()).execute().use { resp ->
+        http.newCall(Request.Builder().url(url).build()).execute().use { resp ->
             if (!resp.isSuccessful) throw Exception("GitHub 返回 ${resp.code}")
             val total = resp.body.contentLength().takeIf { it > 0 } ?: r.size
             resp.body.byteStream().use { input ->
@@ -254,6 +291,8 @@ class Updater(private val app: App, private val http: OkHttpClient, private val 
     }
 
     companion object {
+        private const val PROXY_ORIGIN = "https://gh.19890704.xyz"
+        private const val PROXY_GITHUB_PREFIX = "$PROXY_ORIGIN/github/"
         const val TEST_APK = "SteamWallpaper-test.apk"
 
 fun apkName(version: String) = "SteamWallpaper-v$version.apk"
